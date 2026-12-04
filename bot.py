@@ -2,6 +2,7 @@ import asyncio
 import logging
 import os
 import math
+from tariffs import SUBSCRIPTION_DAYS, TARIFFS, upgrade_price
 from decimal import Decimal, InvalidOperation
 from datetime import datetime, timezone
 
@@ -22,20 +23,13 @@ from h1_client import (
 from platega_client import MERCHANT_ID, PlategaAPIError, create_payment, get_transaction, is_configured as platega_is_configured
 
 BOT_TOKEN = os.getenv("BOT_TOKEN")
-SUBSCRIPTION_DAYS = max(1, int(os.getenv("SUBSCRIPTION_DAYS", "30")))
+
 PAYMENT_CHECK_INTERVAL = max(10, int(os.getenv("PAYMENT_CHECK_INTERVAL", "20")))
 SUPPORT_URL = "https://t.me/vozduh_vpn_support"
 PRIVACY_URL = "https://telegra.ph/Politika-konfidencialnosti-10-17-72"
 OFFER_URL = "https://telegra.ph/Polzovatelskoe-soglashenie-10-17-42"
 
 # Единый источник правды по тарифам
-TARIFFS = {
-    "tariff_3":  {"devices": 3,  "amount": 81,  "name": "Старт"},
-    "tariff_5":  {"devices": 5,  "amount": 135, "name": "Комфорт"},
-    "tariff_7":  {"devices": 7,  "amount": 189, "name": "Максимум"},
-    "tariff_10": {"devices": 10, "amount": 243, "name": "Семейный"},
-}
-
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 dp = Dispatcher()
@@ -183,7 +177,6 @@ async def process_payment(transaction_id: str, expected_user_id: int):
             )
             
         if result.get("issued"):
-            await update_payment_status(transaction_id, "issued")
             return {"status": "issued", "issued_now": True, "kind": kind, **result}
         latest = await get_payment(transaction_id)
         return {"status": "issued" if latest and latest.get("status") == "issued" else "processing", "issued_now": False}
@@ -351,15 +344,14 @@ async def my_subscription(message: Message):
     if current_devices < 10 and subscription.get("expires_at"):
         try:
             expires_at = datetime.fromisoformat(subscription["expires_at"])
-            remaining_days = (expires_at - datetime.now(timezone.utc)).days
+            remaining_days = math.ceil((expires_at - datetime.now(timezone.utc)).total_seconds() / 86400)
             if remaining_days >= 1:
                 buttons = []
                 current_plan = get_tariff_by_name(subscription.get("tariff"))
                 if current_plan:
                     for plan in TARIFFS.values():
                         if plan["devices"] > current_devices:
-                            diff = plan["amount"] - current_plan["amount"]
-                            price = math.ceil(diff * (remaining_days / 30.0))
+                            price = upgrade_price(current_plan, plan)
                             buttons.append([InlineKeyboardButton(
                                 text=f"⬆️ {plan['name']} ({plan['devices']} устр.) — {price} ₽",
                                 callback_data=f"upg:{plan['devices']}"
@@ -377,7 +369,8 @@ async def handle_upgrade_click(callback: CallbackQuery):
         await callback.answer("Оплата не настроена.", show_alert=True)
         return
     
-    target_devices = int(callback.data.split(":")[1])
+    raw_target = callback.data.partition(":")[2]
+    target_devices = int(raw_target) if raw_target.isascii() and raw_target.isdecimal() else 0
     target_plan = get_tariff_by_devices(target_devices)
     
     sub = await get_subscription(callback.from_user.id)
@@ -391,13 +384,15 @@ async def handle_upgrade_click(callback: CallbackQuery):
         return
 
     expires_at = datetime.fromisoformat(sub["expires_at"])
-    remaining_days = (expires_at - datetime.now(timezone.utc)).days
+    remaining_days = math.ceil((expires_at - datetime.now(timezone.utc)).total_seconds() / 86400)
     if remaining_days < 1:
         await callback.answer("До конца подписки меньше дня. Апгрейд недоступен.", show_alert=True)
         return
 
-    diff = target_plan["amount"] - current_plan["amount"]
-    price = math.ceil(diff * (remaining_days / 30.0))
+    if target_plan is None or target_devices <= current_plan["devices"]:
+        await callback.answer("Этот переход недоступен.", show_alert=True)
+        return
+    price = upgrade_price(current_plan, target_plan)
 
     try:
         info = await create_payment(

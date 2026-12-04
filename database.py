@@ -314,17 +314,17 @@ async def get_payment_issuance_status(payment_id):
         return row[0] if row else None
 
 
-async def claim_payment_issuance(payment_id: int, user_id: int) -> bool:
-    async with aiosqlite.connect(DB_PATH) as db:
+async def claim_payment_issuance(payment_id: str, user_id: int) -> bool:
+    async with aiosqlite.connect(DB_NAME) as db:
         await db.execute("BEGIN IMMEDIATE")
 
         cursor = await db.execute(
             """
-            SELECT status, updated_at
+            SELECT status, user_id, julianday(updated_at) < julianday(?)
             FROM payment_issuance
-            WHERE payment_id = ? AND user_id = ?
+            WHERE payment_id = ?
             """,
-            (payment_id, user_id)
+            ((utcnow() - timedelta(minutes=ISSUANCE_LEASE_MINUTES)).isoformat(), payment_id)
         )
         row = await cursor.fetchone()
 
@@ -340,12 +340,11 @@ async def claim_payment_issuance(payment_id: int, user_id: int) -> bool:
             await db.commit()
             return True
 
-        status, updated_at = row
+        status, owner_id, stale = row
+        if owner_id != user_id:
+            return False
 
-        if status == "failed" or (
-            status == "processing"
-            and updated_at < await _get_stale_timestamp(db)
-        ):
+        if status == "failed" or (status == "processing" and stale):
             await db.execute(
                 """
                 UPDATE payment_issuance
@@ -361,6 +360,19 @@ async def claim_payment_issuance(payment_id: int, user_id: int) -> bool:
 
         await db.commit()
         return False
+
+async def finish_payment_issuance(payment_id: str):
+    now = utcnow().isoformat()
+    async with aiosqlite.connect(DB_NAME) as db:
+        await db.execute(
+            "UPDATE payment_issuance SET status = 'completed', updated_at = ? WHERE payment_id = ?",
+            (now, payment_id),
+        )
+        await db.execute(
+            "UPDATE payments SET status = 'issued', updated_at = ? WHERE transaction_id = ?",
+            (now, payment_id),
+        )
+        await db.commit()
 
 async def fail_payment_issuance(payment_id, error_type):
     async with aiosqlite.connect(DB_NAME) as db:
