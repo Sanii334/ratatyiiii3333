@@ -5,7 +5,7 @@ import aiohttp
 
 H1_PANEL_API_URL = os.getenv("H1_PANEL_API_URL", "").rstrip("/")
 H1_PANEL_API_TOKEN = os.getenv("H1_PANEL_API_TOKEN", "")
-H1_INBOUND_ID = os.getenv("H1_INBOUND_ID", "ib_4cc5c5fa4a")
+H1_INBOUND_ID = os.getenv("H1_INBOUND_ID", "").strip()
 H1_API_TIMEOUT_SECONDS = float(os.getenv("H1_API_TIMEOUT_SECONDS", "15"))
 
 class H1APIError(RuntimeError):
@@ -78,6 +78,22 @@ async def get_client(name: str) -> dict[str, Any] | None:
     client = data.get("client")
     return client if isinstance(client, dict) else data
 
+async def get_provisioning_inbound_ids() -> list[str]:
+    inbounds = await get_inbounds()
+    available = []
+    for inbound in inbounds:
+        identifier = inbound.get("id") or inbound.get("inbound_id")
+        enabled = inbound.get("enabled", inbound.get("enable"))
+        if identifier and enabled is True and str(inbound.get("protocol", "")).lower() == "vless":
+            available.append(str(identifier))
+    if H1_INBOUND_ID:
+        if H1_INBOUND_ID not in available:
+            raise H1APIError("Заданный инбаунд отсутствует среди активных VLESS-инбаундов")
+        return [H1_INBOUND_ID]
+    if not available:
+        raise H1APIError("Панель не вернула активные VLESS-инбаунды")
+    return list(dict.fromkeys(available))
+
 async def create_vpn_client(
     user_id: int,
     days: int,
@@ -92,8 +108,6 @@ async def create_vpn_client(
         raise ValueError("device_limit должен быть 3, 5, 7 или 10")
     if traffic_limit_gb < 0:
         raise ValueError("traffic_limit_gb не может быть отрицательным")
-    if not H1_INBOUND_ID:
-        raise H1APIError("Не задана переменная H1_INBOUND_ID")
 
     name = f"tg_{user_id}"
     existing = await get_client(name)
@@ -108,7 +122,7 @@ async def create_vpn_client(
         "device_limit": device_limit,
         "traffic_limit_gb": traffic_limit_gb,
         "manual": True,
-        "inbound_ids": [H1_INBOUND_ID],
+        "inbound_ids": await get_provisioning_inbound_ids(),
     }
     data = await _request("POST", "/create", json_body=payload)
     client = data.get("client")

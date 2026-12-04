@@ -435,7 +435,7 @@ async def check_h1_on_startup():
             return
         matching = any(str(item.get("id", item.get("inbound_id", ""))) == str(H1_INBOUND_ID) for item in inbounds)
         logger.info("H1 API доступен; инбаундов получено: %s", len(inbounds))
-        if not matching:
+        if H1_INBOUND_ID and not matching:
             logger.warning("H1_INBOUND_ID не найден среди инбаундов панели")
     except H1APIError as exc:
         logger.warning("Проверка H1 API не прошла: %s", type(exc).__name__)
