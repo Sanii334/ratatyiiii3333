@@ -1,0 +1,211 @@
+import tempfile
+import unittest
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, patch
+
+import bot
+import database
+from tariffs import TARIFFS, upgrade_price
+from ops.sqlite_backup import backup
+from ops.verify_restore import verify
+
+
+class OfflineBotTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        directory = self.enterContext(tempfile.TemporaryDirectory())
+        self.enterContext(patch.object(database, "DB_NAME", str(Path(directory) / "test.db")))
+        self.enterContext(patch("aiohttp.ClientSession._request", side_effect=AssertionError("Unexpected HTTP request")))
+        await database.init_db()
+        await database.save_payment(
+            transaction_id="test-payment", user_id=42, username="fixture",
+            tariff="Test", devices=3, amount=100, days=30,
+        )
+        self.transaction = {
+            "id": "test-payment", "status": "CONFIRMED",
+            "paymentDetails": {"amount": 100, "currency": "RUB"},
+        }
+        self.platega = self.enterContext(patch.object(bot, "get_transaction", return_value=self.transaction))
+        self.h1 = self.enterContext(patch.object(bot, "create_vpn_client", return_value={
+            "uuid": "test-client", "subscription_url": "https://example.invalid/test"
+        }))
+
+    async def test_confirmed_payment_issues_once(self):
+        first = await bot.process_payment("test-payment", 42)
+        second = await bot.process_payment("test-payment", 42)
+        self.assertTrue(first["issued_now"])
+        self.assertFalse(second["issued_now"])
+        self.assertEqual((await database.get_subscription(42))["vpn_client_id"], "test-client")
+        self.h1.assert_awaited_once()
+        self.platega.assert_awaited_once()
+
+    async def test_rejects_wrong_amount(self):
+        self.transaction["paymentDetails"]["amount"] = 99
+        with self.assertRaises(bot.PlategaAPIError):
+            await bot.process_payment("test-payment", 42)
+        self.assertIsNone(await database.get_subscription(42))
+        self.h1.assert_not_awaited()
+
+    async def test_retry_after_h1_failure(self):
+        self.h1.side_effect = bot.H1APIError("simulated outage")
+        with self.assertRaises(bot.H1APIError):
+            await bot.process_payment("test-payment", 42)
+        self.h1.side_effect = None
+        self.assertTrue((await bot.process_payment("test-payment", 42))["issued_now"])
+
+    async def test_start_replies_through_mock_telegram(self):
+        message = SimpleNamespace(answer=AsyncMock())
+        await bot.start(message)
+        message.answer.assert_awaited_once()
+        self.assertIs(message.answer.await_args.kwargs["reply_markup"], bot.main_keyboard)
+
+    async def test_production_requires_restored_database(self):
+        missing = Path(database.DB_NAME).with_name("missing.db")
+        with patch.object(database, "CONFIGURED_DB_PATH", str(missing)):
+            with patch.object(database, "DB_NAME", str(missing)):
+                with self.assertRaises(database.aiosqlite.OperationalError):
+                    await database.init_db()
+            self.assertFalse(missing.exists())
+        with patch.object(database, "CONFIGURED_DB_PATH", database.DB_NAME):
+            await database.init_db()
+            self.assertIsNotNone(await database.get_payment("test-payment"))
+
+    async def test_restore_preserves_history_counts(self):
+        await self.save_plan(42, 20)
+        self.assertTrue(await database.claim_trial(42))
+        self.assertTrue(await database.claim_payment_issuance("test-payment", 42))
+        source = Path(database.DB_NAME)
+        restored = source.with_name("restored.db")
+        backup(source, restored)
+        self.assertEqual(verify(source), verify(restored))
+        self.assertEqual(verify(restored), {
+            "subscriptions": 1, "payments": 1, "trial_claims": 1, "payment_issuance": 1,
+        })
+
+    async def save_plan(self, user_id, days, tariff="Старт"):
+        expiry = (datetime.now(timezone.utc) + timedelta(days=days)).isoformat()
+        await database.save_subscription(
+            user_id=user_id, username=None, tariff=tariff, devices=3, days=30,
+            vpn_client_id="existing-uuid", vpn_key="https://example.invalid/existing", expires_at=expiry,
+        )
+        return bot.expiry_seconds({"expires_at": expiry})
+
+    async def test_renewal_retries_same_absolute_deadline(self):
+        previous = await self.save_plan(42, 20)
+        with patch.object(bot, "update_client_expiry", side_effect=[bot.H1APIError("timeout"), {}]) as update:
+            with self.assertRaises(bot.H1APIError):
+                await bot.process_payment("test-payment", 42)
+            self.assertTrue((await bot.process_payment("test-payment", 42))["issued_now"])
+        target = previous + 30 * 86400
+        self.assertEqual([call.args for call in update.await_args_list], [("tg_42", target, 3)] * 2)
+        self.assertEqual(bot.expiry_seconds(await database.get_subscription(42)), target)
+        self.h1.assert_not_awaited()
+
+    async def test_expired_renewal_starts_now(self):
+        await self.save_plan(42, -3)
+        before = int(datetime.now(timezone.utc).timestamp()) + 30 * 86400
+        with patch.object(bot, "update_client_expiry") as update:
+            await bot.process_payment("test-payment", 42)
+        self.assertGreaterEqual(update.await_args.args[1], before)
+        self.assertLessEqual(update.await_args.args[1], before + 2)
+
+    async def test_trial_is_created_once_and_paid_purchase_reuses_client(self):
+        message = SimpleNamespace(from_user=SimpleNamespace(id=42, username=None), answer=AsyncMock())
+        await bot.trial_period(message)
+        await bot.trial_period(message)
+        self.h1.assert_awaited_once_with(user_id=42, days=3, device_limit=3)
+        trial = await database.get_subscription(42)
+        self.assertEqual(trial["tariff"], bot.TRIAL_TARIFF)
+        with patch.object(bot, "update_client_expiry") as update:
+            await bot.process_payment("test-payment", 42)
+        update.assert_awaited_once()
+        paid = await database.get_subscription(42)
+        self.assertEqual(paid["vpn_client_id"], trial["vpn_client_id"])
+        self.assertEqual(paid["vpn_key"], trial["vpn_key"])
+
+    async def test_referral_reward_is_applied_once_after_payment(self):
+        previous = await self.save_plan(90, 20)
+        await database.register_referral(42, 42)
+        await database.register_referral(42, 90)
+        await database.register_referral(42, 91)
+        self.assertEqual(tuple(await database.referral_counts(90)), (1, 0, 0))
+        await bot.process_payment("test-payment", 42)
+        telegram = SimpleNamespace(send_message=AsyncMock())
+        with patch.object(bot, "update_client_expiry") as update:
+            await bot.process_referrals(telegram)
+            await bot.process_referrals(telegram)
+        update.assert_awaited_once_with("tg_90", previous + 7 * 86400)
+        telegram.send_message.assert_awaited_once()
+        self.assertEqual(tuple(await database.referral_counts(90)), (1, 1, 1))
+
+    async def test_referral_retries_same_deadline_after_failed_patch(self):
+        previous = await self.save_plan(90, 20)
+        await database.register_referral(42, 90)
+        await bot.process_payment("test-payment", 42)
+        telegram = SimpleNamespace(send_message=AsyncMock())
+        with patch.object(bot, "update_client_expiry", side_effect=[bot.H1APIError("timeout"), {}]) as update:
+            await bot.process_referrals(telegram)
+            self.assertEqual(bot.expiry_seconds(await database.get_subscription(90)), previous)
+            await bot.process_referrals(telegram)
+        target = previous + 7 * 86400
+        self.assertEqual([call.args for call in update.await_args_list], [("tg_90", target)] * 2)
+        self.assertEqual(bot.expiry_seconds(await database.get_subscription(90)), target)
+
+    async def test_ineligible_inviter_does_not_earn_reward(self):
+        await self.save_plan(90, 2, bot.TRIAL_TARIFF)
+        await database.register_referral(42, 90)
+        await bot.process_payment("test-payment", 42)
+        self.assertEqual(await database.pending_referrals(), [])
+        self.assertEqual(tuple(await database.referral_counts(90)), (1, 1, 0))
+
+    async def test_notices_are_deduplicated_and_follow_new_expiry(self):
+        await self.save_plan(42, 2)
+        telegram = SimpleNamespace(send_message=AsyncMock())
+        await bot.send_subscription_notices(telegram)
+        await bot.send_subscription_notices(telegram)
+        self.assertEqual(telegram.send_message.await_count, 1)
+        await self.save_plan(42, 31)
+        await bot.send_subscription_notices(telegram)
+        self.assertEqual(telegram.send_message.await_count, 1)
+        await self.save_plan(42, -1)
+        await bot.send_subscription_notices(telegram)
+        self.assertEqual(telegram.send_message.await_count, 2)
+
+    async def test_each_paid_upgrade_preserves_subscription(self):
+        plans = list(TARIFFS.values())
+        expiry = (datetime.now(timezone.utc) + timedelta(days=20)).isoformat()
+        url = "https://example.invalid/existing"
+        user_id = 100
+        with patch.object(bot, "update_client_device_limit") as update:
+            for index, current in enumerate(plans):
+                for target in plans[index + 1:]:
+                    user_id += 1
+                    with self.subTest(source=current["name"], target=target["name"]):
+                        transaction_id = f"upgrade-{user_id}"
+                        price = upgrade_price(current, target)
+                        await database.save_subscription(
+                            user_id=user_id, username=None, tariff=current["name"],
+                            devices=current["devices"], days=20, vpn_client_id="existing-uuid",
+                            vpn_key=url, expires_at=expiry,
+                        )
+                        await database.save_payment(
+                            transaction_id=transaction_id, user_id=user_id, username=None,
+                            tariff=target["name"], devices=target["devices"], amount=price,
+                            days=20, kind="upgrade", target_devices=target["devices"],
+                        )
+                        self.platega.return_value = {
+                            "id": transaction_id, "status": "CONFIRMED",
+                            "paymentDetails": {"amount": price, "currency": "RUB"},
+                        }
+                        self.assertTrue((await bot.process_payment(transaction_id, user_id))["issued_now"])
+                        self.assertFalse((await bot.process_payment(transaction_id, user_id))["issued_now"])
+                        update.assert_awaited_with(f"tg_{user_id}", target["devices"])
+                        subscription = await database.get_subscription(user_id)
+                        self.assertEqual(subscription["devices"], target["devices"])
+                        self.assertEqual(subscription["tariff"], target["name"])
+                        self.assertEqual(subscription["vpn_client_id"], "existing-uuid")
+                        self.assertEqual(subscription["vpn_key"], url)
+                        self.assertEqual(subscription["expires_at"], expiry)
+            self.assertEqual(update.await_count, 6)
+        self.h1.assert_not_awaited()

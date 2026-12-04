@@ -2,8 +2,10 @@
 import os
 import aiosqlite
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 
-DB_NAME = os.path.join(
+CONFIGURED_DB_PATH = os.getenv("VOZDUH_DB_PATH", "").strip()
+DB_NAME = CONFIGURED_DB_PATH or os.path.join(
     os.path.dirname(os.path.abspath(__file__)),
     "vozduh.db"
 )
@@ -16,7 +18,18 @@ def utcnow():
 
 
 async def init_db():
-    async with aiosqlite.connect(DB_NAME) as db:
+    database = Path(DB_NAME).resolve().as_uri() + "?mode=rw" if CONFIGURED_DB_PATH else DB_NAME
+    async with aiosqlite.connect(database, uri=bool(CONFIGURED_DB_PATH)) as db:
+        if CONFIGURED_DB_PATH:
+            async with db.execute("PRAGMA quick_check") as cursor:
+                if await cursor.fetchall() != [("ok",)]:
+                    raise RuntimeError("SQLite не прошла проверку целостности")
+            async with db.execute("SELECT name FROM sqlite_master WHERE type = 'table'") as cursor:
+                names = {row[0] for row in await cursor.fetchall()}
+            required = {"subscriptions", "payments", "trial_claims", "payment_issuance"}
+            if not required.issubset(names):
+                raise RuntimeError("В перенесённой SQLite отсутствуют обязательные таблицы")
+
         await db.execute("PRAGMA journal_mode=WAL")
         await db.execute("PRAGMA busy_timeout=5000")
 
@@ -97,6 +110,27 @@ async def init_db():
                 ADD COLUMN status TEXT NOT NULL DEFAULT 'claimed'
             """)
 
+        await db.executescript("""
+            CREATE TABLE IF NOT EXISTS subscription_expiry_targets (
+                operation_id TEXT PRIMARY KEY,
+                user_id INTEGER NOT NULL,
+                expires_at INTEGER NOT NULL,
+                applied INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE UNIQUE INDEX IF NOT EXISTS one_pending_expiry
+                ON subscription_expiry_targets(user_id) WHERE applied = 0;
+            CREATE TABLE IF NOT EXISTS referrals (
+                friend_id INTEGER PRIMARY KEY,
+                inviter_id INTEGER NOT NULL CHECK(inviter_id != friend_id),
+                state TEXT NOT NULL DEFAULT 'invited'
+            );
+            CREATE TABLE IF NOT EXISTS subscription_notices (
+                user_id INTEGER NOT NULL,
+                expires_at TEXT NOT NULL,
+                kind TEXT NOT NULL,
+                PRIMARY KEY(user_id, expires_at, kind)
+            );
+        """)
         await db.commit()
 
 
@@ -112,6 +146,101 @@ async def get_subscription(user_id):
         row = await cur.fetchone()
 
         return dict(row) if row else None
+
+
+async def expiry_target(operation_id, user_id, candidate):
+    async with aiosqlite.connect(DB_NAME) as db:
+        await db.execute("BEGIN IMMEDIATE")
+        cursor = await db.execute(
+            "SELECT expires_at FROM subscription_expiry_targets WHERE operation_id = ? AND user_id = ?",
+            (operation_id, user_id),
+        )
+        row = await cursor.fetchone()
+        if row:
+            return row[0]
+        await db.execute(
+            "INSERT INTO subscription_expiry_targets(operation_id, user_id, expires_at) VALUES (?, ?, ?)",
+            (operation_id, user_id, candidate),
+        )
+        await db.commit()
+        return candidate
+
+
+async def register_referral(friend_id, inviter_id):
+    if friend_id == inviter_id:
+        return
+    async with aiosqlite.connect(DB_NAME) as db:
+        await db.execute("""
+            INSERT OR IGNORE INTO referrals(friend_id, inviter_id)
+            SELECT ?, ? WHERE NOT EXISTS (
+                SELECT 1 FROM payments WHERE user_id = ? AND status = 'issued' AND kind = 'subscription'
+            ) AND NOT EXISTS (
+                SELECT 1 FROM subscriptions WHERE user_id = ? AND tariff IN ('Старт', 'Комфорт', 'Максимум', 'Семейный')
+            )
+        """, (friend_id, inviter_id, friend_id, friend_id))
+        await db.commit()
+
+
+async def referral_counts(inviter_id):
+    async with aiosqlite.connect(DB_NAME) as db:
+        cursor = await db.execute("""
+            SELECT COUNT(*), COUNT(CASE WHEN state IN ('pending', 'rewarded', 'ineligible') THEN 1 END),
+                   COUNT(CASE WHEN state = 'rewarded' THEN 1 END)
+            FROM referrals WHERE inviter_id = ?
+        """, (inviter_id,))
+        return await cursor.fetchone()
+
+
+async def pending_referrals():
+    async with aiosqlite.connect(DB_NAME) as db:
+        cursor = await db.execute(
+            "SELECT friend_id, inviter_id FROM referrals WHERE state = 'pending' ORDER BY friend_id"
+        )
+        return await cursor.fetchall()
+
+
+async def finish_referral(friend_id, inviter_id, expiry):
+    async with aiosqlite.connect(DB_NAME) as db:
+        await db.execute("BEGIN IMMEDIATE")
+        cursor = await db.execute(
+            "UPDATE referrals SET state = 'rewarded' WHERE friend_id = ? AND state = 'pending'",
+            (friend_id,),
+        )
+        if cursor.rowcount:
+            await db.execute("UPDATE subscriptions SET expires_at = ? WHERE user_id = ?", (expiry, inviter_id))
+            await db.execute(
+                "UPDATE subscription_expiry_targets SET applied = 1 WHERE operation_id = ?",
+                (f"referral:{friend_id}",),
+            )
+        await db.commit()
+        return bool(cursor.rowcount)
+
+
+async def due_notices():
+    async with aiosqlite.connect(DB_NAME) as db:
+        cursor = await db.execute("""
+            WITH due AS (
+                SELECT user_id, expires_at,
+                    CASE WHEN julianday(expires_at) <= julianday('now') THEN 'expired'
+                         ELSE 'ending' END AS kind
+                FROM subscriptions
+                WHERE status = 'active' AND julianday(expires_at) <= julianday('now', '+3 days')
+                  AND (tariff IN ('Старт', 'Комфорт', 'Максимум', 'Семейный')
+                       OR julianday(expires_at) <= julianday('now'))
+            )
+            SELECT user_id, expires_at, kind FROM due
+            WHERE NOT EXISTS (
+                SELECT 1 FROM subscription_notices n
+                WHERE n.user_id = due.user_id AND n.expires_at = due.expires_at AND n.kind = due.kind
+            )
+        """)
+        return await cursor.fetchall()
+
+
+async def record_notice(user_id, expires_at, kind):
+    async with aiosqlite.connect(DB_NAME) as db:
+        await db.execute("INSERT OR IGNORE INTO subscription_notices VALUES (?, ?, ?)", (user_id, expires_at, kind))
+        await db.commit()
 
 
 async def save_subscription(
@@ -170,7 +299,8 @@ async def upgrade_subscription_devices(
     user_id,
     *,
     new_tariff,
-    new_devices
+    new_devices,
+    payment_id=None,
 ):
     async with aiosqlite.connect(DB_NAME) as db:
         await db.execute("""
@@ -183,6 +313,16 @@ async def upgrade_subscription_devices(
             user_id
         ))
 
+        if payment_id is not None:
+            now = utcnow().isoformat()
+            await db.execute(
+                "UPDATE payment_issuance SET status = 'completed', updated_at = ? WHERE payment_id = ?",
+                (now, payment_id),
+            )
+            await db.execute(
+                "UPDATE payments SET status = 'issued', updated_at = ? WHERE transaction_id = ?",
+                (now, payment_id),
+            )
         await db.commit()
 
 
@@ -314,17 +454,17 @@ async def get_payment_issuance_status(payment_id):
         return row[0] if row else None
 
 
-async def claim_payment_issuance(payment_id: int, user_id: int) -> bool:
-    async with aiosqlite.connect(DB_PATH) as db:
+async def claim_payment_issuance(payment_id: str, user_id: int) -> bool:
+    async with aiosqlite.connect(DB_NAME) as db:
         await db.execute("BEGIN IMMEDIATE")
 
         cursor = await db.execute(
             """
-            SELECT status, updated_at
+            SELECT status, user_id, julianday(updated_at) < julianday(?)
             FROM payment_issuance
-            WHERE payment_id = ? AND user_id = ?
+            WHERE payment_id = ?
             """,
-            (payment_id, user_id)
+            ((utcnow() - timedelta(minutes=ISSUANCE_LEASE_MINUTES)).isoformat(), payment_id)
         )
         row = await cursor.fetchone()
 
@@ -340,12 +480,11 @@ async def claim_payment_issuance(payment_id: int, user_id: int) -> bool:
             await db.commit()
             return True
 
-        status, updated_at = row
+        status, owner_id, stale = row
+        if owner_id != user_id:
+            return False
 
-        if status == "failed" or (
-            status == "processing"
-            and updated_at < await _get_stale_timestamp(db)
-        ):
+        if status == "failed" or (status == "processing" and stale):
             await db.execute(
                 """
                 UPDATE payment_issuance
@@ -361,6 +500,34 @@ async def claim_payment_issuance(payment_id: int, user_id: int) -> bool:
 
         await db.commit()
         return False
+
+async def finish_payment_issuance(payment_id: str):
+    now = utcnow().isoformat()
+    async with aiosqlite.connect(DB_NAME) as db:
+        await db.execute("BEGIN IMMEDIATE")
+        await db.execute("""
+            UPDATE referrals SET state = CASE WHEN EXISTS (
+                SELECT 1 FROM subscriptions AS s WHERE s.user_id = referrals.inviter_id
+                AND s.status = 'active' AND julianday(s.expires_at) > julianday('now')
+                AND s.tariff IN ('Старт', 'Комфорт', 'Максимум', 'Семейный')
+            ) THEN 'pending' ELSE 'ineligible' END
+            WHERE state = 'invited' AND friend_id = (
+                SELECT user_id FROM payments WHERE transaction_id = ? AND kind = 'subscription'
+            )
+        """, (payment_id,))
+        await db.execute(
+            "UPDATE subscription_expiry_targets SET applied = 1 WHERE operation_id = ?",
+            (f"payment:{payment_id}",),
+        )
+        await db.execute(
+            "UPDATE payment_issuance SET status = 'completed', updated_at = ? WHERE payment_id = ?",
+            (now, payment_id),
+        )
+        await db.execute(
+            "UPDATE payments SET status = 'issued', updated_at = ? WHERE transaction_id = ?",
+            (now, payment_id),
+        )
+        await db.commit()
 
 async def fail_payment_issuance(payment_id, error_type):
     async with aiosqlite.connect(DB_NAME) as db:
@@ -396,7 +563,7 @@ async def claim_trial(user_id):
         await db.execute("BEGIN IMMEDIATE")
 
         try:
-            await db.execute("""
+            inserted = await db.execute("""
                 INSERT OR IGNORE INTO trial_claims (
                     user_id,
                     claimed_at,
@@ -407,6 +574,9 @@ async def claim_trial(user_id):
                 user_id,
                 now_text
             ))
+            if inserted.rowcount:
+                await db.commit()
+                return True
 
             cur = await db.execute("""
                 SELECT claimed_at, status
