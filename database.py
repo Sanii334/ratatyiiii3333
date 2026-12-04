@@ -550,7 +550,7 @@ async def claim_trial(user_id):
         await db.execute("BEGIN IMMEDIATE")
 
         try:
-            await db.execute("""
+            inserted = await db.execute("""
                 INSERT OR IGNORE INTO trial_claims (
                     user_id,
                     claimed_at,
@@ -561,6 +561,9 @@ async def claim_trial(user_id):
                 user_id,
                 now_text
             ))
+            if inserted.rowcount:
+                await db.commit()
+                return True
 
             cur = await db.execute("""
                 SELECT claimed_at, status

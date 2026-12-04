@@ -17,7 +17,7 @@ from database import (
     init_db, get_subscription, save_subscription, upgrade_subscription_devices,
     save_payment, get_payment, get_pending_payments, update_payment_status,
     claim_payment_issuance, finish_payment_issuance, fail_payment_issuance,
-    claim_trial, cancel_trial_claim, expiry_target, register_referral, referral_counts,
+    claim_trial, finish_trial_claim, cancel_trial_claim, expiry_target, register_referral, referral_counts,
     pending_referrals, finish_referral, due_notices, record_notice
 )
 from h1_client import (
@@ -53,6 +53,10 @@ def expiry_seconds(subscription):
 
 def expiry_iso(timestamp):
     return datetime.fromtimestamp(timestamp, timezone.utc).isoformat()
+
+
+def days_remaining(subscription):
+    return math.ceil((expiry_seconds(subscription) - datetime.now(timezone.utc).timestamp()) / 86400)
 
 
 def paid_active(subscription):
@@ -341,6 +345,7 @@ async def activate_trial(message: Message):
             raise H1APIError("H1 не вернул корректную HTTPS-ссылку подписки")
             
         await save_subscription(user_id=user_id, username=message.from_user.username, tariff=TRIAL_TARIFF, devices=3, days=3, vpn_client_id=str(client_id), vpn_key=subscription_key)
+        await finish_trial_claim(user_id)
         
         await message.answer(f"✅ Пробный период активирован на 3 дня!\n\n🔑 Ссылка на подключение:\n{subscription_key}\n\nСохрани ссылку, она также доступна в разделе «📱 Моя подписка».", reply_markup=main_keyboard)
     except Exception as e:
@@ -410,10 +415,9 @@ async def my_subscription(message: Message):
     # Проверяем возможность апгрейда
     upgrade_kb = None
     current_devices = subscription.get("devices", 0)
-    if current_devices < 10 and subscription.get("expires_at"):
+    if current_devices < 10 and paid_active(subscription):
         try:
-            expires_at = datetime.fromisoformat(subscription["expires_at"])
-            remaining_days = math.ceil((expires_at - datetime.now(timezone.utc)).total_seconds() / 86400)
+            remaining_days = days_remaining(subscription)
             if remaining_days >= 1:
                 buttons = []
                 current_plan = get_tariff_by_name(subscription.get("tariff"))
@@ -463,7 +467,7 @@ async def handle_upgrade_click(callback: CallbackQuery):
     target_plan = get_tariff_by_devices(target_devices)
     
     sub = await get_subscription(callback.from_user.id)
-    if not sub or sub.get("status") != "active":
+    if not paid_active(sub):
         await callback.answer("Подписка неактивна.", show_alert=True)
         return
     
@@ -472,8 +476,7 @@ async def handle_upgrade_click(callback: CallbackQuery):
         await callback.answer("Текущий тариф не распознан.", show_alert=True)
         return
 
-    expires_at = datetime.fromisoformat(sub["expires_at"])
-    remaining_days = math.ceil((expires_at - datetime.now(timezone.utc)).total_seconds() / 86400)
+    remaining_days = days_remaining(sub)
     if remaining_days < 1:
         await callback.answer("До конца подписки меньше дня. Апгрейд недоступен.", show_alert=True)
         return

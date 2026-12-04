@@ -85,6 +85,20 @@ class OfflineBotTests(unittest.IsolatedAsyncioTestCase):
         self.assertGreaterEqual(update.await_args.args[1], before)
         self.assertLessEqual(update.await_args.args[1], before + 2)
 
+    async def test_trial_is_created_once_and_paid_purchase_reuses_client(self):
+        message = SimpleNamespace(from_user=SimpleNamespace(id=42, username=None), answer=AsyncMock())
+        await bot.trial_period(message)
+        await bot.trial_period(message)
+        self.h1.assert_awaited_once_with(user_id=42, days=3, device_limit=3)
+        trial = await database.get_subscription(42)
+        self.assertEqual(trial["tariff"], bot.TRIAL_TARIFF)
+        with patch.object(bot, "update_client_expiry") as update:
+            await bot.process_payment("test-payment", 42)
+        update.assert_awaited_once()
+        paid = await database.get_subscription(42)
+        self.assertEqual(paid["vpn_client_id"], trial["vpn_client_id"])
+        self.assertEqual(paid["vpn_key"], trial["vpn_key"])
+
     async def test_referral_reward_is_applied_once_after_payment(self):
         previous = await self.save_plan(90, 20)
         await database.register_referral(42, 42)
