@@ -139,3 +139,16 @@ async def update_client_device_limit(name: str, device_limit: int) -> dict[str, 
     if not isinstance(client, dict):
         raise H1APIError("H1 не вернул объект обновлённого клиента")
     return client
+
+
+async def update_client_expiry(name: str, expires_at: int, device_limit: int | None = None):
+    payload = {"expires_at": expires_at}
+    if device_limit is not None:
+        payload["device_limit"] = device_limit
+    data = await _request("PATCH", f"/clients/{quote(name, safe='')}", json_body=payload)
+    client = data.get("client")
+    if not isinstance(client, dict) or str(client.get("expires_at")) != str(expires_at):
+        raise H1APIError("Панель не подтвердила целевой срок подписки")
+    if device_limit is not None and str(client.get("device_limit")) != str(device_limit):
+        raise H1APIError("Панель не подтвердила лимит устройств")
+    return client

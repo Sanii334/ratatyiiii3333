@@ -5,20 +5,24 @@ import math
 from tariffs import SUBSCRIPTION_DAYS, TARIFFS, upgrade_price
 from decimal import Decimal, InvalidOperation
 from datetime import datetime, timezone
+from urllib.parse import urlencode
 
 from aiogram import Bot, Dispatcher, F
+from aiogram.exceptions import TelegramForbiddenError
 from aiogram.filters import CommandStart
+from aiogram.filters.command import CommandObject
 from aiogram.types import Message, CallbackQuery, ReplyKeyboardMarkup, KeyboardButton, InlineKeyboardMarkup, InlineKeyboardButton
 
 from database import (
     init_db, get_subscription, save_subscription, upgrade_subscription_devices,
     save_payment, get_payment, get_pending_payments, update_payment_status,
     claim_payment_issuance, finish_payment_issuance, fail_payment_issuance,
-    claim_trial, cancel_trial_claim
+    claim_trial, cancel_trial_claim, expiry_target, register_referral, referral_counts,
+    pending_referrals, finish_referral, due_notices, record_notice
 )
 from h1_client import (
     H1APIError, H1_INBOUND_ID, create_vpn_client, get_client,
-    get_inbounds, update_client_device_limit
+    get_inbounds, update_client_device_limit, update_client_expiry
 )
 from platega_client import MERCHANT_ID, PlategaAPIError, create_payment, get_transaction, is_configured as platega_is_configured
 
@@ -33,12 +37,33 @@ OFFER_URL = "https://telegra.ph/Polzovatelskoe-soglashenie-10-17-42"
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 dp = Dispatcher()
+subscription_locks = [asyncio.Lock() for _ in range(64)]
+TRIAL_TARIFF = "Пробный (3 дня)"
+
+
+def expiry_seconds(subscription):
+    value = subscription.get("expires_at") if subscription else None
+    if not value:
+        return 0
+    if str(value).isdigit():
+        return int(value)
+    parsed = datetime.fromisoformat(value)
+    return int((parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)).timestamp())
+
+
+def expiry_iso(timestamp):
+    return datetime.fromtimestamp(timestamp, timezone.utc).isoformat()
+
+
+def paid_active(subscription):
+    return bool(subscription and subscription["status"] == "active"
+                and get_tariff_by_name(subscription["tariff"])
+                and expiry_seconds(subscription) > datetime.now(timezone.utc).timestamp())
 
 main_keyboard = ReplyKeyboardMarkup(
     keyboard=[
         [KeyboardButton(text="☁️ Купить VPN")],
-        [KeyboardButton(text="🎁 Пробный период")],
-        [KeyboardButton(text="📱 Моя подписка")],
+        [KeyboardButton(text="📱 Моя подписка"), KeyboardButton(text="🎁 Пробный период")],
         [KeyboardButton(text="🆘 Помощь")]
     ],
     resize_keyboard=True,
@@ -88,6 +113,20 @@ async def issue_subscription_after_verified_payment(*, payment_id: str, user_id:
         return {"issued": False, "reason": "duplicate_payment"}
     
     try:
+        subscription = await get_subscription(user_id)
+        if subscription and subscription.get("vpn_client_id"):
+            target = await expiry_target(
+                f"payment:{payment_id}", user_id,
+                max(expiry_seconds(subscription), int(datetime.now(timezone.utc).timestamp())) + days * 86400,
+            )
+            await update_client_expiry(f"tg_{user_id}", target, devices)
+            expires_at = await save_subscription(
+                user_id=user_id, username=username, tariff=tariff, devices=devices, days=days,
+                vpn_client_id=subscription["vpn_client_id"], vpn_key=subscription["vpn_key"],
+                expires_at=expiry_iso(target),
+            )
+            await finish_payment_issuance(payment_id)
+            return {"issued": True, "subscription_url": subscription["vpn_key"], "expires_at": expires_at}
         try:
             client = await create_vpn_client(user_id=user_id, days=days, device_limit=devices)
         except H1APIError as exc:
@@ -110,25 +149,37 @@ async def issue_subscription_after_verified_payment(*, payment_id: str, user_id:
         await fail_payment_issuance(payment_id.strip(), type(exc).__name__)
         raise
 
-async def process_upgrade_after_verified_payment(*, payment_id: str, user_id: int, target_devices: int, new_tariff: str):
+async def process_upgrade_after_verified_payment(*, payment_id: str, user_id: int, target_devices: int, new_tariff: str, amount: int):
     if not await claim_payment_issuance(payment_id, user_id):
         return {"issued": False, "reason": "duplicate_payment"}
     
     try:
         sub = await get_subscription(user_id)
-        if not sub or sub.get("status") != "active" or not sub.get("vpn_client_id"):
-            raise H1APIError("Нет активной подписки для апгрейда")
-        
+        if not paid_active(sub) or not sub.get("vpn_client_id"):
+            raise H1APIError("Нет активной платной подписки для апгрейда")
+        current = get_tariff_by_name(sub["tariff"])
+        target = get_tariff_by_name(new_tariff)
+        if not target or target["devices"] != target_devices:
+            raise H1APIError("В заказе указан несуществующий тариф")
+        if current["devices"] >= target_devices or upgrade_price(current, target) != amount:
+            raise H1APIError("Заказ апгрейда устарел и требует сверки")
+
         client_name = f"tg_{user_id}"
         await update_client_device_limit(client_name, target_devices)
-        await upgrade_subscription_devices(user_id, new_tariff=new_tariff, new_devices=target_devices)
-        await finish_payment_issuance(payment_id)
+        await upgrade_subscription_devices(
+            user_id, new_tariff=new_tariff, new_devices=target_devices, payment_id=payment_id,
+        )
         return {"issued": True, "new_tariff": new_tariff, "devices": target_devices}
     except Exception as exc:
         await fail_payment_issuance(payment_id, type(exc).__name__)
         raise
 
 async def process_payment(transaction_id: str, expected_user_id: int):
+    async with subscription_locks[expected_user_id % len(subscription_locks)]:
+        return await process_payment_locked(transaction_id, expected_user_id)
+
+
+async def process_payment_locked(transaction_id: str, expected_user_id: int):
     payment = await get_payment(transaction_id)
     if not payment or int(payment["user_id"]) != expected_user_id:
         return {"status": "not_found", "issued_now": False}
@@ -164,7 +215,8 @@ async def process_payment(transaction_id: str, expected_user_id: int):
                 payment_id=transaction_id,
                 user_id=int(payment["user_id"]),
                 target_devices=int(payment["target_devices"]),
-                new_tariff=payment["tariff"]
+                new_tariff=payment["tariff"],
+                amount=int(payment["amount"]),
             )
         else:
             result = await issue_subscription_after_verified_payment(
@@ -203,8 +255,14 @@ async def notify_issued(bot: Bot, user_id: int, result: dict):
 
 # --- ХЭНДЛЕРЫ КОМАНД ---
 @dp.message(CommandStart())
-async def start(message: Message):
-    await message.answer("☁️ Добро пожаловать в «Воздух VPN»!\n\nНадёжное подключение — без лишних сложностей.\n\nВыбери нужный раздел в меню ниже.", reply_markup=main_keyboard)
+async def start(message: Message, command: CommandObject | None = None):
+    if command and command.args:
+        code = command.args.removeprefix("ref_")
+        if command.args.startswith("ref_") and code.isascii() and code.isdecimal() and len(code) <= 16:
+            inviter_id = int(code)
+            if paid_active(await get_subscription(inviter_id)):
+                await register_referral(message.from_user.id, inviter_id)
+    await message.answer("☁️ Воздух VPN\n\nПять локаций в одной подписке. Выбери тариф, попробуй VPN на 3 дня или открой свою подписку.", reply_markup=main_keyboard)
 
 @dp.message(F.text == "☁️ Купить VPN")
 async def buy_vpn(message: Message):
@@ -213,6 +271,12 @@ async def buy_vpn(message: Message):
         lines.append(f"{plan['name']} — {plan['devices']} устр. — {plan['amount']} ₽ за {SUBSCRIPTION_DAYS} дней")
     lines.append("\nВыбери тариф для создания платёжной ссылки.")
     await message.answer("\n".join(lines), reply_markup=get_tariffs_keyboard())
+
+
+@dp.callback_query(F.data == "plans")
+async def open_plans(callback: CallbackQuery):
+    await callback.answer()
+    await buy_vpn(callback.message)
 
 @dp.callback_query(F.data.in_(set(TARIFFS.keys())))
 async def choose_tariff(callback: CallbackQuery):
@@ -225,11 +289,11 @@ async def choose_tariff(callback: CallbackQuery):
         logger.exception("Не удалось проверить существующую подписку")
         await callback.answer("Не удалось проверить подписку. Попробуй позже.", show_alert=True)
         return
-    if subscription and (subscription.get("vpn_client_id") or subscription.get("status") == "active"):
-        await callback.answer("У тебя уже есть активная подписка. Используй раздел «📱 Моя подписка» для апгрейда.", show_alert=True)
+    plan = TARIFFS[callback.data]
+    if paid_active(subscription) and subscription["tariff"] != plan["name"]:
+        await callback.answer("Для продления выбери свой тариф. Лимит устройств меняется в разделе «Моя подписка».", show_alert=True)
         return
     
-    plan = TARIFFS[callback.data]
     try:
         info = await create_payment(user_id=callback.from_user.id, username=callback.from_user.username, amount=plan["amount"], devices=plan["devices"], days=SUBSCRIPTION_DAYS)
         await save_payment(transaction_id=info["transaction_id"], user_id=callback.from_user.id, username=callback.from_user.username, tariff=plan["name"], devices=plan["devices"], amount=plan["amount"], days=SUBSCRIPTION_DAYS, kind="subscription")
@@ -245,11 +309,16 @@ async def choose_tariff(callback: CallbackQuery):
 # --- ТРИАЛ ---
 @dp.message(F.text == "🎁 Пробный период")
 async def trial_period(message: Message):
+    async with subscription_locks[message.from_user.id % len(subscription_locks)]:
+        await activate_trial(message)
+
+
+async def activate_trial(message: Message):
     user_id = message.from_user.id
     try:
         sub = await get_subscription(user_id)
-        if sub and sub.get("status") == "active" and sub.get("vpn_client_id"):
-            await message.answer("У тебя уже есть активная подписка. Пробный период доступен только один раз и только при отсутствии платной подписки.", reply_markup=main_keyboard)
+        if sub and sub.get("vpn_client_id"):
+            await message.answer("Пробный период доступен один раз до покупки подписки.", reply_markup=main_keyboard)
             return
         
         # Атомарно занимаем триал
@@ -271,7 +340,7 @@ async def trial_period(message: Message):
         if not isinstance(subscription_key, str) or not subscription_key.startswith("https://"):
             raise H1APIError("H1 не вернул корректную HTTPS-ссылку подписки")
             
-        await save_subscription(user_id=user_id, username=message.from_user.username, tariff="Пробный (3 дня)", devices=3, days=3, vpn_client_id=str(client_id), vpn_key=subscription_key)
+        await save_subscription(user_id=user_id, username=message.from_user.username, tariff=TRIAL_TARIFF, devices=3, days=3, vpn_client_id=str(client_id), vpn_key=subscription_key)
         
         await message.answer(f"✅ Пробный период активирован на 3 дня!\n\n🔑 Ссылка на подключение:\n{subscription_key}\n\nСохрани ссылку, она также доступна в разделе «📱 Моя подписка».", reply_markup=main_keyboard)
     except Exception as e:
@@ -330,10 +399,10 @@ async def my_subscription(message: Message):
 
     details = [
         "📱 Моя подписка", "",
-        f"Статус: {subscription.get('status', 'неизвестен')}",
+        f"Статус: {'действует' if expiry_seconds(subscription) > datetime.now(timezone.utc).timestamp() else 'истекла'}",
         f"Тариф: {subscription.get('tariff') or 'не указан'}",
         f"Устройства: {subscription.get('devices') or 'не указано'}",
-        f"Действует до: {subscription.get('expires_at') or 'не указано'}"
+        f"Действует до: {expiry_iso(expiry_seconds(subscription))[:10]}"
     ]
     if subscription.get("vpn_key"):
         details.extend(["", "🔑 Ссылка на подключение:", subscription["vpn_key"]])
@@ -361,7 +430,27 @@ async def my_subscription(message: Message):
         except Exception:
             logger.exception("Ошибка расчёта апгрейда")
 
-    await message.answer("\n".join(details), reply_markup=upgrade_kb or main_keyboard)
+    actions = upgrade_kb.inline_keyboard if upgrade_kb else []
+    actions.append([InlineKeyboardButton(text="Выбрать тариф", callback_data="plans")])
+    if paid_active(subscription):
+        actions.append([InlineKeyboardButton(text="Пригласить друга", callback_data="referrals")])
+    await message.answer("\n".join(details), reply_markup=InlineKeyboardMarkup(inline_keyboard=actions))
+
+
+@dp.callback_query(F.data == "referrals")
+async def referrals_screen(callback: CallbackQuery, bot: Bot):
+    user_id = callback.from_user.id
+    if not paid_active(await get_subscription(user_id)):
+        await callback.answer("Приглашения доступны с активной платной подпиской.", show_alert=True)
+        return
+    link = f"https://t.me/{(await bot.me()).username}?start=ref_{user_id}"
+    invited, paid, rewarded = await referral_counts(user_id)
+    share = "https://t.me/share/url?" + urlencode({"url": link, "text": "Воздух VPN"})
+    await callback.message.answer(
+        f"Пригласи друга и получи 7 дней VPN\n\n{link}\n\nПриглашено: {invited}\nОплатили: {paid}\nБонусных дней: {rewarded * 7}",
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="Поделиться ссылкой", url=share)]]),
+    )
+    await callback.answer()
 
 @dp.callback_query(F.data.startswith("upg:"))
 async def handle_upgrade_click(callback: CallbackQuery):
@@ -456,22 +545,73 @@ async def payment_monitor(bot: Bot):
             logger.exception("Ошибка списка ожидающих платежей")
         await asyncio.sleep(PAYMENT_CHECK_INTERVAL)
 
+
+async def process_referrals(bot: Bot):
+    for friend_id, inviter_id in await pending_referrals():
+        async with subscription_locks[inviter_id % len(subscription_locks)]:
+            try:
+                subscription = await get_subscription(inviter_id)
+                target = await expiry_target(
+                    f"referral:{friend_id}", inviter_id, expiry_seconds(subscription) + 7 * 86400,
+                )
+                await update_client_expiry(f"tg_{inviter_id}", target)
+                if await finish_referral(friend_id, inviter_id, expiry_iso(target)):
+                    await bot.send_message(
+                        inviter_id, "🎉 Твой друг подключился к Воздух VPN! Мы добавили 7 бесплатных дней к твоей подписке. Спасибо, что рекомендуешь нас!",
+                    )
+            except Exception as exc:
+                logger.warning("Ошибка обработки реферального бонуса: %s", type(exc).__name__)
+
+
+async def send_subscription_notices(bot: Bot):
+    for user_id, expiry, kind in await due_notices():
+        async with subscription_locks[user_id % len(subscription_locks)]:
+            subscription = await get_subscription(user_id)
+            if not subscription or subscription["expires_at"] != expiry:
+                continue
+            expired = expiry_seconds(subscription) <= datetime.now(timezone.utc).timestamp()
+            if expired != (kind == "expired"):
+                continue
+            if expired:
+                text = "☁️ Твоя подписка на Воздух VPN закончилась. Возвращайся — мы уже скучаем! Продли подписку и продолжай пользоваться VPN."
+                label = "Оплатить подписку"
+            else:
+                text = "⏳ Твоя подписка на Воздух VPN скоро закончится. Продли её заранее, чтобы оставаться на связи!"
+                label = "Продлить подписку"
+            keyboard = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text=label, callback_data="plans")]])
+            try:
+                await bot.send_message(user_id, text, reply_markup=keyboard)
+            except TelegramForbiddenError:
+                pass
+            except Exception as exc:
+                logger.warning("Ошибка доставки напоминания: %s", type(exc).__name__)
+                continue
+            await record_notice(user_id, expiry, kind)
+
+
+async def subscription_monitor(bot: Bot):
+    while True:
+        try:
+            await process_referrals(bot)
+            await send_subscription_notices(bot)
+        except Exception as exc:
+            logger.warning("Ошибка фоновой проверки подписок: %s", type(exc).__name__)
+        await asyncio.sleep(60)
+
 async def main():
     if not BOT_TOKEN:
         raise RuntimeError("Не задан BOT_TOKEN. Добавь токен в переменные окружения Bothost.")
     await init_db()
     await check_h1_on_startup()
     bot = Bot(token=BOT_TOKEN)
-    monitor = asyncio.create_task(payment_monitor(bot))
+    monitors = [asyncio.create_task(payment_monitor(bot)), asyncio.create_task(subscription_monitor(bot))]
     try:
         logger.info("Бот запускается")
         await dp.start_polling(bot)
     finally:
-        monitor.cancel()
-        try:
-            await monitor
-        except asyncio.CancelledError:
-            pass
+        for monitor in monitors:
+            monitor.cancel()
+        await asyncio.gather(*monitors, return_exceptions=True)
         await bot.session.close()
 
 if __name__ == "__main__":

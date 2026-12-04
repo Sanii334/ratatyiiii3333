@@ -58,6 +58,81 @@ class OfflineBotTests(unittest.IsolatedAsyncioTestCase):
         message.answer.assert_awaited_once()
         self.assertIs(message.answer.await_args.kwargs["reply_markup"], bot.main_keyboard)
 
+    async def save_plan(self, user_id, days, tariff="Старт"):
+        expiry = (datetime.now(timezone.utc) + timedelta(days=days)).isoformat()
+        await database.save_subscription(
+            user_id=user_id, username=None, tariff=tariff, devices=3, days=30,
+            vpn_client_id="existing-uuid", vpn_key="https://example.invalid/existing", expires_at=expiry,
+        )
+        return bot.expiry_seconds({"expires_at": expiry})
+
+    async def test_renewal_retries_same_absolute_deadline(self):
+        previous = await self.save_plan(42, 20)
+        with patch.object(bot, "update_client_expiry", side_effect=[bot.H1APIError("timeout"), {}]) as update:
+            with self.assertRaises(bot.H1APIError):
+                await bot.process_payment("test-payment", 42)
+            self.assertTrue((await bot.process_payment("test-payment", 42))["issued_now"])
+        target = previous + 30 * 86400
+        self.assertEqual([call.args for call in update.await_args_list], [("tg_42", target, 3)] * 2)
+        self.assertEqual(bot.expiry_seconds(await database.get_subscription(42)), target)
+        self.h1.assert_not_awaited()
+
+    async def test_expired_renewal_starts_now(self):
+        await self.save_plan(42, -3)
+        before = int(datetime.now(timezone.utc).timestamp()) + 30 * 86400
+        with patch.object(bot, "update_client_expiry") as update:
+            await bot.process_payment("test-payment", 42)
+        self.assertGreaterEqual(update.await_args.args[1], before)
+        self.assertLessEqual(update.await_args.args[1], before + 2)
+
+    async def test_referral_reward_is_applied_once_after_payment(self):
+        previous = await self.save_plan(90, 20)
+        await database.register_referral(42, 42)
+        await database.register_referral(42, 90)
+        await database.register_referral(42, 91)
+        self.assertEqual(tuple(await database.referral_counts(90)), (1, 0, 0))
+        await bot.process_payment("test-payment", 42)
+        telegram = SimpleNamespace(send_message=AsyncMock())
+        with patch.object(bot, "update_client_expiry") as update:
+            await bot.process_referrals(telegram)
+            await bot.process_referrals(telegram)
+        update.assert_awaited_once_with("tg_90", previous + 7 * 86400)
+        telegram.send_message.assert_awaited_once()
+        self.assertEqual(tuple(await database.referral_counts(90)), (1, 1, 1))
+
+    async def test_referral_retries_same_deadline_after_failed_patch(self):
+        previous = await self.save_plan(90, 20)
+        await database.register_referral(42, 90)
+        await bot.process_payment("test-payment", 42)
+        telegram = SimpleNamespace(send_message=AsyncMock())
+        with patch.object(bot, "update_client_expiry", side_effect=[bot.H1APIError("timeout"), {}]) as update:
+            await bot.process_referrals(telegram)
+            self.assertEqual(bot.expiry_seconds(await database.get_subscription(90)), previous)
+            await bot.process_referrals(telegram)
+        target = previous + 7 * 86400
+        self.assertEqual([call.args for call in update.await_args_list], [("tg_90", target)] * 2)
+        self.assertEqual(bot.expiry_seconds(await database.get_subscription(90)), target)
+
+    async def test_ineligible_inviter_does_not_earn_reward(self):
+        await self.save_plan(90, 2, bot.TRIAL_TARIFF)
+        await database.register_referral(42, 90)
+        await bot.process_payment("test-payment", 42)
+        self.assertEqual(await database.pending_referrals(), [])
+        self.assertEqual(tuple(await database.referral_counts(90)), (1, 1, 0))
+
+    async def test_notices_are_deduplicated_and_follow_new_expiry(self):
+        await self.save_plan(42, 2)
+        telegram = SimpleNamespace(send_message=AsyncMock())
+        await bot.send_subscription_notices(telegram)
+        await bot.send_subscription_notices(telegram)
+        self.assertEqual(telegram.send_message.await_count, 1)
+        await self.save_plan(42, 31)
+        await bot.send_subscription_notices(telegram)
+        self.assertEqual(telegram.send_message.await_count, 1)
+        await self.save_plan(42, -1)
+        await bot.send_subscription_notices(telegram)
+        self.assertEqual(telegram.send_message.await_count, 2)
+
     async def test_each_paid_upgrade_preserves_subscription(self):
         plans = list(TARIFFS.values())
         expiry = (datetime.now(timezone.utc) + timedelta(days=20)).isoformat()
