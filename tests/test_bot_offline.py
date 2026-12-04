@@ -8,6 +8,8 @@ from unittest.mock import AsyncMock, patch
 import bot
 import database
 from tariffs import TARIFFS, upgrade_price
+from ops.sqlite_backup import backup
+from ops.verify_restore import verify
 
 
 class OfflineBotTests(unittest.IsolatedAsyncioTestCase):
@@ -57,6 +59,29 @@ class OfflineBotTests(unittest.IsolatedAsyncioTestCase):
         await bot.start(message)
         message.answer.assert_awaited_once()
         self.assertIs(message.answer.await_args.kwargs["reply_markup"], bot.main_keyboard)
+
+    async def test_production_requires_restored_database(self):
+        missing = Path(database.DB_NAME).with_name("missing.db")
+        with patch.object(database, "CONFIGURED_DB_PATH", str(missing)):
+            with patch.object(database, "DB_NAME", str(missing)):
+                with self.assertRaises(database.aiosqlite.OperationalError):
+                    await database.init_db()
+            self.assertFalse(missing.exists())
+        with patch.object(database, "CONFIGURED_DB_PATH", database.DB_NAME):
+            await database.init_db()
+            self.assertIsNotNone(await database.get_payment("test-payment"))
+
+    async def test_restore_preserves_history_counts(self):
+        await self.save_plan(42, 20)
+        self.assertTrue(await database.claim_trial(42))
+        self.assertTrue(await database.claim_payment_issuance("test-payment", 42))
+        source = Path(database.DB_NAME)
+        restored = source.with_name("restored.db")
+        backup(source, restored)
+        self.assertEqual(verify(source), verify(restored))
+        self.assertEqual(verify(restored), {
+            "subscriptions": 1, "payments": 1, "trial_claims": 1, "payment_issuance": 1,
+        })
 
     async def save_plan(self, user_id, days, tariff="Старт"):
         expiry = (datetime.now(timezone.utc) + timedelta(days=days)).isoformat()

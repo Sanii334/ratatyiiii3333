@@ -2,8 +2,10 @@
 import os
 import aiosqlite
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 
-DB_NAME = os.path.join(
+CONFIGURED_DB_PATH = os.getenv("VOZDUH_DB_PATH", "").strip()
+DB_NAME = CONFIGURED_DB_PATH or os.path.join(
     os.path.dirname(os.path.abspath(__file__)),
     "vozduh.db"
 )
@@ -16,7 +18,18 @@ def utcnow():
 
 
 async def init_db():
-    async with aiosqlite.connect(DB_NAME) as db:
+    database = Path(DB_NAME).resolve().as_uri() + "?mode=rw" if CONFIGURED_DB_PATH else DB_NAME
+    async with aiosqlite.connect(database, uri=bool(CONFIGURED_DB_PATH)) as db:
+        if CONFIGURED_DB_PATH:
+            async with db.execute("PRAGMA quick_check") as cursor:
+                if await cursor.fetchall() != [("ok",)]:
+                    raise RuntimeError("SQLite не прошла проверку целостности")
+            async with db.execute("SELECT name FROM sqlite_master WHERE type = 'table'") as cursor:
+                names = {row[0] for row in await cursor.fetchall()}
+            required = {"subscriptions", "payments", "trial_claims", "payment_issuance"}
+            if not required.issubset(names):
+                raise RuntimeError("В перенесённой SQLite отсутствуют обязательные таблицы")
+
         await db.execute("PRAGMA journal_mode=WAL")
         await db.execute("PRAGMA busy_timeout=5000")
 
