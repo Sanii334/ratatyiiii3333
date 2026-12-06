@@ -36,6 +36,10 @@ def classify(path: Path) -> dict[str, int]:
                         AND c.status = 'processing') THEN 'pending_trial'
                     WHEN EXISTS (SELECT 1 FROM referrals r WHERE r.inviter_id = e.user_id
                         AND r.state = 'pending') THEN 'pending_referral'
+                    WHEN EXISTS (SELECT 1 FROM managed_vpn_profiles m WHERE m.user_id = e.user_id
+                        AND m.uuid = e.vpn_client_id AND m.state = 'removed') THEN 'removed'
+                    WHEN EXISTS (SELECT 1 FROM managed_vpn_profiles m WHERE m.user_id = e.user_id
+                        AND m.uuid = e.vpn_client_id) THEN 'managed_requires_replica_verification'
                     ELSE 'requires_h1_ownership_and_replica_verification'
                 END AS outcome FROM expirations e
             )

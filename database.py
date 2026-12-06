@@ -140,6 +140,19 @@ async def init_db():
                 kind TEXT NOT NULL,
                 PRIMARY KEY(user_id, expires_at, kind)
             );
+            CREATE TABLE IF NOT EXISTS managed_vpn_profiles (
+                user_id INTEGER PRIMARY KEY,
+                uuid TEXT NOT NULL,
+                warned_at TEXT,
+                warned_expiry TEXT,
+                state TEXT NOT NULL DEFAULT 'live' CHECK(state IN ('live', 'deleting', 'removed'))
+            );
+            CREATE TABLE IF NOT EXISTS removed_vpn_profiles (
+                uuid TEXT PRIMARY KEY,
+                user_id INTEGER NOT NULL,
+                expires_at TEXT NOT NULL,
+                removed_at TEXT NOT NULL
+            );
         """)
         await db.commit()
 
@@ -285,7 +298,8 @@ async def save_subscription(
     days,
     vpn_client_id,
     vpn_key,
-    expires_at=None
+    expires_at=None,
+    created_by_bot=False,
 ):
     expiry = expires_at or (
         utcnow() + timedelta(days=days)
@@ -322,6 +336,13 @@ async def save_subscription(
             vpn_client_id,
             vpn_key
         ))
+
+        if created_by_bot:
+            await db.execute("""
+                INSERT INTO managed_vpn_profiles(user_id, uuid) VALUES (?, ?)
+                ON CONFLICT(user_id) DO UPDATE SET uuid = excluded.uuid,
+                    warned_at = NULL, warned_expiry = NULL, state = 'live'
+            """, (user_id, vpn_client_id))
 
         await db.commit()
 

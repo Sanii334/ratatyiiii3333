@@ -18,7 +18,7 @@ from aiogram.filters.command import CommandObject
 from aiogram.types import Message, CallbackQuery, ReplyKeyboardMarkup, KeyboardButton, InlineKeyboardMarkup, InlineKeyboardButton
 
 from database import (
-    CONFIGURED_DB_PATH, init_db, get_subscription, save_subscription, upgrade_subscription_devices,
+    CONFIGURED_DB_PATH, DB_NAME, init_db, get_subscription, save_subscription, upgrade_subscription_devices,
     save_payment, get_payment, get_pending_payments, update_payment_status, confirm_payment,
     claim_payment_issuance, finish_payment_issuance, fail_payment_issuance,
     claim_trial, finish_trial_claim, cancel_trial_claim, expiry_target, register_referral, referral_counts,
@@ -32,6 +32,7 @@ from platega_client import MERCHANT_ID, PlategaAPIError, create_payment, get_tra
 from ops.sqlite_backup import backup_daily
 from ops.cleanup_audit import classify
 from ops.health import serve_health
+from ops.profile_cleanup import cleanup_expired_profiles, cleanup_incomplete
 
 BOT_TOKEN = os.getenv("BOT_TOKEN")
 
@@ -66,7 +67,12 @@ class PaymentCallbackLimit(BaseMiddleware):
         self.last_request.move_to_end(key)
         if len(self.last_request) > 4096:
             self.last_request.popitem(last=False)
-        return await handler(event, data)
+        if checking:
+            return await handler(event, data)
+        async with subscription_locks[event.from_user.id % len(subscription_locks)]:
+            if await cleanup_incomplete(Path(DB_NAME), event.from_user.id):
+                return await event.answer("VPN-профиль обновляется. Попробуй оформить заказ позже.", show_alert=True)
+            return await handler(event, data)
 
 
 dp.callback_query.outer_middleware(PaymentCallbackLimit())
@@ -140,7 +146,7 @@ def get_tariff_by_name(name: str) -> dict | None:
 # --- ПЛАТЕЖИ И ВЫДАЧА ---
 async def create_paid_client(user_id: int, days: int, devices: int):
     try:
-        return await create_vpn_client(user_id=user_id, days=days, device_limit=devices)
+        return await create_vpn_client(user_id=user_id, days=days, device_limit=devices), True
     except H1APIError as exc:
         if "уже существует" not in str(exc):
             raise
@@ -148,7 +154,7 @@ async def create_paid_client(user_id: int, days: int, devices: int):
         existing_devices = client.get("device_limit") if client else None
         if existing_devices is None or int(existing_devices) != devices:
             raise
-        return client
+        return client, False
 
 
 async def issue_subscription_after_verified_payment(*, payment_id: str, user_id: int, username: str | None, tariff: str, devices: int, days: int):
@@ -170,13 +176,15 @@ async def issue_subscription_after_verified_payment(*, payment_id: str, user_id:
                 max(previous_expiry, now) + days * 86400,
             )
             client_name = f"tg_{user_id}"
+            created = False
             try:
                 client = await update_client_expiry(client_name, target, devices)
             except H1NotFound:
                 if previous_expiry > now:
                     raise
-                await create_paid_client(user_id, days, devices)
+                provisioned, direct_create = await create_paid_client(user_id, days, devices)
                 client = await update_client_expiry(client_name, target, devices)
+                created = bool(direct_create and provisioned.get("uuid") and provisioned["uuid"] == client.get("uuid"))
 
             client_id = subscription["vpn_client_id"]
             subscription_key = subscription["vpn_key"]
@@ -189,18 +197,18 @@ async def issue_subscription_after_verified_payment(*, payment_id: str, user_id:
             expires_at = await save_subscription(
                 user_id=user_id, username=username, tariff=tariff, devices=devices, days=days,
                 vpn_client_id=client_id, vpn_key=subscription_key,
-                expires_at=expiry_iso(target),
+                expires_at=expiry_iso(target), created_by_bot=created,
             )
             await finish_payment_issuance(payment_id)
             return {"issued": True, "subscription_url": subscription_key, "expires_at": expires_at}
-        client = await create_paid_client(user_id, days, devices)
+        client, created = await create_paid_client(user_id, days, devices)
         
         subscription_key = client.get("subscription_url") or client.get("sub_url")
         client_id = client.get("uuid") or client.get("id") or f"tg_{user_id}"
         if not isinstance(subscription_key, str) or not subscription_key.startswith("https://"):
             raise H1APIError("H1 не вернул корректную HTTPS-ссылку подписки")
         
-        expires_at = await save_subscription(user_id=user_id, username=username, tariff=tariff, devices=devices, days=days, vpn_client_id=str(client_id), vpn_key=subscription_key)
+        expires_at = await save_subscription(user_id=user_id, username=username, tariff=tariff, devices=devices, days=days, vpn_client_id=str(client_id), vpn_key=subscription_key, created_by_bot=bool(created and client.get("uuid")))
         await finish_payment_issuance(payment_id.strip())
         return {"issued": True, "subscription_url": subscription_key, "expires_at": client.get("expires_at") or expires_at}
     except Exception as exc:
@@ -411,7 +419,7 @@ async def activate_trial(message: Message):
         if not isinstance(subscription_key, str) or not subscription_key.startswith("https://"):
             raise H1APIError("H1 не вернул корректную HTTPS-ссылку подписки")
             
-        await save_subscription(user_id=user_id, username=message.from_user.username, tariff=TRIAL_TARIFF, devices=3, days=3, vpn_client_id=str(client_id), vpn_key=subscription_key)
+        await save_subscription(user_id=user_id, username=message.from_user.username, tariff=TRIAL_TARIFF, devices=3, days=3, vpn_client_id=str(client_id), vpn_key=subscription_key, created_by_bot=bool(client.get("uuid")))
         await finish_trial_claim(user_id)
         
         await message.answer(f"✅ Пробный период активирован на 3 дня!\n\n🔑 Ссылка на подключение:\n{subscription_key}\n\nСохрани ссылку, она также доступна в разделе «📱 Моя подписка».", reply_markup=main_keyboard)
@@ -694,6 +702,15 @@ async def database_cleanup_audit(path: Path):
         await asyncio.sleep(1800)
 
 
+async def database_cleanup_monitor(bot: Bot, path: Path):
+    while True:
+        try:
+            await cleanup_expired_profiles(bot, path, subscription_locks)
+        except Exception as exc:
+            logger.error("Ошибка проверки реплик VPN: %s", type(exc).__name__)
+        await asyncio.sleep(1800)
+
+
 async def main():
     if not BOT_TOKEN:
         raise RuntimeError("Не задан BOT_TOKEN. Добавь токен в переменные окружения Bothost.")
@@ -703,8 +720,11 @@ async def main():
     monitors = [asyncio.create_task(payment_monitor(bot)), asyncio.create_task(subscription_monitor(bot))]
     if CONFIGURED_DB_PATH:
         monitors.append(asyncio.create_task(database_backup_monitor(Path(CONFIGURED_DB_PATH))))
-        if os.getenv("VPN_CLEANUP_MODE") == "dry-run":
+        cleanup_mode = os.getenv("VPN_CLEANUP_MODE")
+        if cleanup_mode == "dry-run":
             monitors.append(asyncio.create_task(database_cleanup_audit(Path(CONFIGURED_DB_PATH))))
+        elif cleanup_mode == "enabled":
+            monitors.append(asyncio.create_task(database_cleanup_monitor(bot, Path(CONFIGURED_DB_PATH))))
         if os.getenv("VPN_HEALTH_ENABLED") == "1":
             port = int(os.environ["PORT"])
             monitors.append(asyncio.create_task(serve_health(bot, get_inbounds, Path(CONFIGURED_DB_PATH), port)))

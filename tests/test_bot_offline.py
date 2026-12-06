@@ -5,6 +5,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
+from uuid import uuid4
 
 import bot
 import database
@@ -12,6 +13,7 @@ import platega_client
 from tariffs import TARIFFS, upgrade_price
 from ops.sqlite_backup import backup
 from ops.cleanup_audit import classify
+from ops import profile_cleanup
 from ops.verify_restore import verify
 
 
@@ -240,6 +242,68 @@ class OfflineBotTests(unittest.IsolatedAsyncioTestCase):
             "requires_h1_ownership_and_replica_verification": 1,
         })
         self.assertEqual((await database.get_subscription(92))["vpn_client_id"], "existing-uuid")
+
+    async def test_cleanup_removes_only_owned_expired_profile_and_allows_purchase(self):
+        profile_id = str(uuid4())
+        now = datetime.now(timezone.utc)
+        expired = now - timedelta(days=4)
+        path = Path(database.DB_NAME)
+        nodes = tuple(str(n) for n in range(1, 6))
+        telegram = SimpleNamespace(send_message=AsyncMock())
+        await database.save_subscription(user_id=42, username=None, tariff="Старт", devices=3, days=30,
+            vpn_client_id=profile_id, vpn_key="https://example.invalid/old", expires_at=expired.isoformat(),
+            created_by_bot=True)
+        await self.save_plan(43, 10)
+        await self.save_plan(44, -4)
+        replicas = {node: {"uuid": profile_id, "expires_at": int(expired.timestamp())} for node in (None, *nodes)}
+
+        async def find(_name, node, *, strict):
+            self.assertTrue(strict)
+            return replicas.get(node)
+
+        failed_once = False
+        async def delete(name, node):
+            nonlocal failed_once
+            self.assertEqual(name, "tg_42")
+            if node == "3" and not failed_once:
+                failed_once = True
+                raise bot.H1APIError("replica timeout")
+            replicas.pop(node)
+
+        with patch.object(profile_cleanup, "get_client_replica", side_effect=find), \
+                patch.object(profile_cleanup, "remove_client_replica", side_effect=delete) as remove:
+            self.assertEqual(await profile_cleanup.eligible_profiles(path, now), [])
+            await database.update_payment_status("test-payment", "expired")
+            await profile_cleanup.reconcile_profile(telegram, path, 42, nodes, now)
+            telegram.send_message.assert_awaited_once()
+            await profile_cleanup.reconcile_profile(telegram, path, 42, nodes, now + timedelta(hours=23))
+            remove.assert_not_awaited()
+            resume_at = now + timedelta(hours=24, seconds=1)
+            await database.update_payment_status("test-payment", "confirmed")
+            await profile_cleanup.reconcile_profile(telegram, path, 42, nodes, resume_at)
+            remove.assert_not_awaited()
+            await database.update_payment_status("test-payment", "expired")
+            with self.assertRaises(bot.H1APIError):
+                await profile_cleanup.reconcile_profile(telegram, path, 42, nodes[:-1], resume_at)
+            replicas[nodes[-1]]["uuid"] = str(uuid4())
+            with self.assertRaises(bot.H1APIError):
+                await profile_cleanup.reconcile_profile(telegram, path, 42, nodes, resume_at)
+            remove.assert_not_awaited()
+            replicas[nodes[-1]]["uuid"] = profile_id
+            with self.assertRaises(bot.H1APIError):
+                await profile_cleanup.reconcile_profile(telegram, path, 42, nodes, resume_at)
+            self.assertTrue(await profile_cleanup.cleanup_incomplete(path, 42))
+            await profile_cleanup.reconcile_profile(telegram, path, 42, nodes, resume_at)
+            self.assertEqual(remove.await_count, 7)
+            self.assertFalse(await profile_cleanup.cleanup_incomplete(path, 42))
+        self.assertEqual((await database.get_subscription(42))["vpn_client_id"], profile_id)
+        new_id = str(uuid4())
+        current = {"uuid": new_id, "subscription_url": "https://example.invalid/new"}
+        self.h1.return_value = current
+        with patch.object(bot, "update_client_expiry", side_effect=[bot.H1NotFound("absent"), current]):
+            await database.update_payment_status("test-payment", "pending")
+            self.assertTrue((await bot.process_payment("test-payment", 42))["issued_now"])
+        self.assertEqual((await database.get_subscription(42))["vpn_client_id"], new_id)
 
     async def test_rejects_foreign_payment_payload_and_callback_owner(self):
         self.assertEqual((await bot.process_payment("test-payment", 43))["status"], "not_found")
