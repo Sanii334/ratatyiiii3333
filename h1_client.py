@@ -13,7 +13,7 @@ class H1APIError(RuntimeError):
 
 
 class H1NotFound(H1APIError):
-    pass
+    client_missing = False
 
 
 def _check_config() -> None:
@@ -51,10 +51,11 @@ async def _request(
                     data = {}
 
                 if not 200 <= response.status < 300:
-                    error_type = H1NotFound if response.status == 404 else H1APIError
-                    raise error_type(
-                        f"H1 API вернул HTTP {response.status}"
-                    )
+                    if response.status == 404:
+                        error = H1NotFound("H1 API вернул HTTP 404")
+                        error.client_missing = isinstance(data, dict) and data.get("error") == "user_not_found"
+                        raise error
+                    raise H1APIError(f"H1 API вернул HTTP {response.status}")
 
                 if not isinstance(data, dict):
                     raise H1APIError("H1 API вернул неожиданный формат ответа")
@@ -74,12 +75,42 @@ async def get_inbounds() -> list[dict[str, Any]]:
     return [item for item in items if isinstance(item, dict)]
 
 async def get_client(name: str) -> dict[str, Any] | None:
+    return await get_client_replica(name)
+
+
+def client_endpoint(name: str, node_id: str | None = None) -> str:
+    path = f"/clients/{quote(name, safe='')}"
+    return f"/fed/lproxy/{quote(node_id, safe='')}{path}" if node_id else path
+
+
+async def get_client_replica(name: str, node_id: str | None = None, *, strict: bool = False) -> dict[str, Any] | None:
     try:
-        data = await _request("GET", f"/clients/{quote(name, safe='')}")
-    except H1NotFound:
+        data = await _request("GET", client_endpoint(name, node_id))
+    except H1NotFound as exc:
+        if strict and not exc.client_missing:
+            raise
         return None
     client = data.get("client")
     return client if isinstance(client, dict) else data
+
+
+async def get_replica_nodes() -> tuple[str, ...]:
+    data = await _request("GET", "/fed/lagg")
+    nodes = data.get("nodes")
+    if not isinstance(nodes, list) or any(not isinstance(node, dict) or not node.get("id") for node in nodes):
+        raise H1APIError("H1 не подтвердил список реплик")
+    ids = tuple(str(node["id"]) for node in nodes)
+    if len(set(ids)) != len(ids):
+        raise H1APIError("H1 вернул повторяющиеся ID реплик")
+    return ids
+
+
+async def remove_client_replica(name: str, node_id: str | None = None):
+    try:
+        await _request("DELETE", client_endpoint(name, node_id))
+    except H1NotFound as exc:
+        if not exc.client_missing:
+            raise
 
 async def get_provisioning_inbound_ids() -> list[str]:
     inbounds = await get_inbounds()
