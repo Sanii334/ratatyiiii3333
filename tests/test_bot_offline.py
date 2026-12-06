@@ -7,6 +7,7 @@ from unittest.mock import AsyncMock, patch
 
 import bot
 import database
+import platega_client
 from tariffs import TARIFFS, upgrade_price
 from ops.sqlite_backup import backup
 from ops.verify_restore import verify
@@ -59,6 +60,19 @@ class OfflineBotTests(unittest.IsolatedAsyncioTestCase):
         await bot.start(message)
         message.answer.assert_awaited_once()
         self.assertIs(message.answer.await_args.kwargs["reply_markup"], bot.main_keyboard)
+
+    async def test_platega_accepts_family_purchase_and_upgrade(self):
+        family = TARIFFS["tariff_10"]
+        with patch.object(platega_client, "_request", return_value={
+            "transactionId": "test-family", "url": "https://example.invalid/pay",
+        }) as request:
+            for amount in (family["amount"], upgrade_price(TARIFFS["tariff_7"], family)):
+                with self.subTest(amount=amount):
+                    result = await platega_client.create_payment(
+                        user_id=42, username=None, amount=amount, devices=family["devices"], days=30,
+                    )
+                    self.assertEqual(result["transaction_id"], "test-family")
+                    self.assertEqual(request.await_args.args[2]["paymentDetails"]["amount"], amount)
 
     async def test_production_requires_restored_database(self):
         missing = Path(database.DB_NAME).with_name("missing.db")

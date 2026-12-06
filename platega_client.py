@@ -3,11 +3,14 @@ from typing import Any
 from urllib.parse import quote
 import aiohttp
 
+from tariffs import TARIFFS
+
 BASE_URL = "https://app.platega.io"
 MERCHANT_ID = os.getenv("PLATEGA_MERCHANT_ID", "").strip()
 SECRET = (os.getenv("PLATEGA_SECRET") or os.getenv("PLATEGA_API_KEY") or "").strip()
 RETURN_URL = os.getenv("PLATEGA_RETURN_URL", "https://t.me/vozd1hVPN_bot").strip()
 FAILED_URL = os.getenv("PLATEGA_FAILED_URL", "https://t.me/vozd1hVPN_bot").strip()
+SUPPORTED_DEVICE_LIMITS = {tariff["devices"] for tariff in TARIFFS.values()}
 
 class PlategaAPIError(RuntimeError):
     pass
@@ -38,7 +41,7 @@ async def _request(method: str, endpoint: str, body: dict[str, Any] | None = Non
         raise PlategaAPIError(f"Не удалось связаться с Platega: {type(exc).__name__}") from None
 
 async def create_payment(*, user_id: int, username: str | None, amount: int, devices: int, days: int) -> dict[str, str]:
-    if user_id <= 0 or amount <= 0 or days <= 0 or devices not in (3, 5, 7):
+    if user_id <= 0 or amount <= 0 or days <= 0 or devices not in SUPPORTED_DEVICE_LIMITS:
         raise ValueError("Некорректные параметры платежа")
     body = {
         "paymentDetails": {"amount": amount, "currency": "RUB"},
