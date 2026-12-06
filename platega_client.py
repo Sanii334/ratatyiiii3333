@@ -25,12 +25,12 @@ async def _request(method: str, endpoint: str, body: dict[str, Any] | None = Non
     timeout = aiohttp.ClientTimeout(total=20)
     try:
         async with aiohttp.ClientSession(timeout=timeout) as session:
-            async with session.request(method, f"{BASE_URL}/{endpoint.lstrip('/')}", headers=headers, json=body, ssl=True) as response:
+            async with session.request(method, f"{BASE_URL}/{endpoint.lstrip('/')}", headers=headers, json=body, ssl=True, allow_redirects=False) as response:
                 try:
                     data = await response.json(content_type=None)
                 except (aiohttp.ContentTypeError, ValueError):
                     data = {}
-                if response.status >= 400:
+                if not 200 <= response.status < 300:
                     raise PlategaAPIError(f"Platega API вернул HTTP {response.status}")
                 if not isinstance(data, dict):
                     raise PlategaAPIError("Platega API вернул неожиданный формат ответа")

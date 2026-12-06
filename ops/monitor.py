@@ -2,8 +2,8 @@
 import argparse
 import time
 from pathlib import Path
-from urllib.error import HTTPError, URLError
-from urllib.request import urlopen
+from http.client import HTTPException, HTTPSConnection
+from urllib.parse import urlsplit
 
 
 def main() -> int:
@@ -17,12 +17,19 @@ def main() -> int:
     failures = []
     if options.health_url:
         try:
-            with urlopen(options.health_url, timeout=10) as response:
-                if response.status != 200:
-                    failures.append(f"Health endpoint returned HTTP {response.status}")
-        except HTTPError as error:
-            failures.append(f"Health endpoint returned HTTP {error.code}")
-        except (URLError, TimeoutError, ValueError):
+            target = urlsplit(options.health_url)
+            if target.scheme != "https" or not target.hostname or target.username or target.fragment:
+                raise ValueError("Health endpoint must use HTTPS")
+            connection = HTTPSConnection(target.hostname, target.port, timeout=10)
+            try:
+                path = target.path or "/"
+                connection.request("GET", path + (f"?{target.query}" if target.query else ""))
+                status = connection.getresponse().status
+                if status != 200:
+                    failures.append(f"Health endpoint returned HTTP {status}")
+            finally:
+                connection.close()
+        except (OSError, HTTPException, ValueError):
             failures.append("Health endpoint could not be reached")
     if options.backup_dir:
         try:

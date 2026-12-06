@@ -2,13 +2,16 @@ import asyncio
 import logging
 import os
 import math
+import re
+from collections import OrderedDict
 from tariffs import SUBSCRIPTION_DAYS, TARIFFS, upgrade_price
 from decimal import Decimal, InvalidOperation
 from datetime import datetime, timezone
 from pathlib import Path
+from time import monotonic
 from urllib.parse import urlencode
 
-from aiogram import Bot, Dispatcher, F
+from aiogram import BaseMiddleware, Bot, Dispatcher, F
 from aiogram.exceptions import TelegramForbiddenError
 from aiogram.filters import CommandStart
 from aiogram.filters.command import CommandObject
@@ -16,10 +19,10 @@ from aiogram.types import Message, CallbackQuery, ReplyKeyboardMarkup, KeyboardB
 
 from database import (
     CONFIGURED_DB_PATH, init_db, get_subscription, save_subscription, upgrade_subscription_devices,
-    save_payment, get_payment, get_pending_payments, update_payment_status,
+    save_payment, get_payment, get_pending_payments, update_payment_status, confirm_payment,
     claim_payment_issuance, finish_payment_issuance, fail_payment_issuance,
     claim_trial, finish_trial_claim, cancel_trial_claim, expiry_target, register_referral, referral_counts,
-    pending_referrals, finish_referral, due_notices, record_notice
+    pending_referrals, finish_referral, due_notices, record_notice, referral_code, lookup_referral_code
 )
 from h1_client import (
     H1APIError, H1NotFound, H1_INBOUND_ID, create_vpn_client, get_client,
@@ -27,6 +30,8 @@ from h1_client import (
 )
 from platega_client import MERCHANT_ID, PlategaAPIError, create_payment, get_transaction, is_configured as platega_is_configured
 from ops.sqlite_backup import backup_daily
+from ops.cleanup_audit import classify
+from ops.health import serve_health
 
 BOT_TOKEN = os.getenv("BOT_TOKEN")
 
@@ -41,6 +46,30 @@ logger = logging.getLogger(__name__)
 dp = Dispatcher()
 subscription_locks = [asyncio.Lock() for _ in range(64)]
 TRIAL_TARIFF = "Пробный (3 дня)"
+POLAND_AVAILABLE = os.getenv("VPN_POLAND_AVAILABLE", "") == "1"
+
+
+class PaymentCallbackLimit(BaseMiddleware):
+    def __init__(self):
+        self.last_request = OrderedDict()
+
+    async def __call__(self, handler, event, data):
+        callback = event.data or ""
+        if callback not in TARIFFS and not callback.startswith(("upg:", "paycheck:")):
+            return await handler(event, data)
+        checking = callback.startswith("paycheck:")
+        key = (event.from_user.id, checking)
+        now = monotonic()
+        if now - self.last_request.get(key, float("-inf")) < (2 if checking else 8):
+            return await event.answer("Подожди несколько секунд и попробуй снова.")
+        self.last_request[key] = now
+        self.last_request.move_to_end(key)
+        if len(self.last_request) > 4096:
+            self.last_request.popitem(last=False)
+        return await handler(event, data)
+
+
+dp.callback_query.outer_middleware(PaymentCallbackLimit())
 
 
 def expiry_seconds(subscription):
@@ -70,7 +99,7 @@ main_keyboard = ReplyKeyboardMarkup(
     keyboard=[
         [KeyboardButton(text="☁️ Купить VPN")],
         [KeyboardButton(text="📱 Моя подписка"), KeyboardButton(text="🎁 Пробный период")],
-        [KeyboardButton(text="🆘 Помощь")]
+        [KeyboardButton(text="🌍 Серверы"), KeyboardButton(text="🆘 Помощь")]
     ],
     resize_keyboard=True,
 )
@@ -225,6 +254,10 @@ async def process_payment_locked(transaction_id: str, expected_user_id: int):
     
     status = str(transaction.get("status", "")).upper()
     if status == "CONFIRMED":
+        payload = transaction.get("payload")
+        expected_payload = f"vozduh:{payment['user_id']}:{payment['devices']}:{payment['days']}"
+        if isinstance(payload, str) and payload.startswith("vozduh:") and payload != expected_payload:
+            raise PlategaAPIError("Данные подтверждённого платежа не совпадают с заказом")
         details = transaction.get("paymentDetails")
         if not isinstance(details, dict):
             raise PlategaAPIError("В ответе Platega отсутствуют данные суммы платежа")
@@ -236,7 +269,7 @@ async def process_payment_locked(transaction_id: str, expected_user_id: int):
         if actual_amount != expected_amount or str(details.get("currency", "")).upper() != "RUB":
             raise PlategaAPIError("Сумма или валюта платежа не совпадает с заказом")
         
-        await update_payment_status(transaction_id, "confirmed")
+        await confirm_payment(transaction_id)
         kind = payment.get("kind", "subscription")
         
         if kind == "upgrade":
@@ -286,12 +319,21 @@ async def notify_issued(bot: Bot, user_id: int, result: dict):
 @dp.message(CommandStart())
 async def start(message: Message, command: CommandObject | None = None):
     if command and command.args:
-        code = command.args.removeprefix("ref_")
-        if command.args.startswith("ref_") and code.isascii() and code.isdecimal() and len(code) <= 16:
-            inviter_id = int(code)
-            if paid_active(await get_subscription(inviter_id)):
-                await register_referral(message.from_user.id, inviter_id)
-    await message.answer("☁️ Воздух VPN\n\nПять локаций в одной подписке. Выбери тариф, попробуй VPN на 3 дня или открой свою подписку.", reply_markup=main_keyboard)
+        legacy = re.fullmatch(r"ref_([0-9]{1,16})", command.args)
+        opaque = re.fullmatch(r"r_([A-Za-z0-9_-]{24})", command.args)
+        inviter_id = int(legacy[1]) if legacy else await lookup_referral_code(opaque[1]) if opaque else None
+        if inviter_id:
+            await register_referral(message.from_user.id, inviter_id)
+    await message.answer("☁️ Воздух VPN\n\nВыбери тариф, попробуй VPN на 3 дня или открой свою подписку.", reply_markup=main_keyboard)
+
+
+@dp.message(F.text == "🌍 Серверы")
+async def server_locations(message: Message):
+    countries = "Германия · Нидерланды · Финляндия · Швеция · США"
+    poland = "Польша — Обход БС"
+    if not POLAND_AVAILABLE:
+        poland += " (подключение проверяется)"
+    await message.answer(f"🌍 Серверы\n\n{countries}\n{poland}", reply_markup=main_keyboard)
 
 @dp.message(F.text == "☁️ Купить VPN")
 async def buy_vpn(message: Message):
@@ -381,6 +423,9 @@ async def activate_trial(message: Message):
 @dp.callback_query(F.data.startswith("paycheck:"))
 async def check_payment_callback(callback: CallbackQuery, bot: Bot):
     transaction_id = callback.data.partition(":")[2]
+    if not re.fullmatch(r"[A-Za-z0-9_-]{1,55}", transaction_id):
+        await callback.answer("Недействительный номер заказа.", show_alert=True)
+        return
     try:
         result = await process_payment(transaction_id, callback.from_user.id)
     except (PlategaAPIError, H1APIError) as exc:
@@ -473,7 +518,7 @@ async def referrals_screen(callback: CallbackQuery, bot: Bot):
     if not paid_active(await get_subscription(user_id)):
         await callback.answer("Приглашения доступны с активной платной подпиской.", show_alert=True)
         return
-    link = f"https://t.me/{(await bot.me()).username}?start=ref_{user_id}"
+    link = f"https://t.me/{(await bot.me()).username}?start=r_{await referral_code(user_id)}"
     invited, paid, rewarded = await referral_counts(user_id)
     share = "https://t.me/share/url?" + urlencode({"url": link, "text": "Воздух VPN"})
     await callback.message.answer(
@@ -639,6 +684,16 @@ async def database_backup_monitor(path: Path):
         await asyncio.sleep(3600)
 
 
+async def database_cleanup_audit(path: Path):
+    while True:
+        try:
+            counts = await asyncio.to_thread(classify, path)
+            logger.info("Проверка срока VPN-профилей, dry-run: %s", counts)
+        except Exception as exc:
+            logger.error("Ошибка проверки срока VPN-профилей: %s", type(exc).__name__)
+        await asyncio.sleep(1800)
+
+
 async def main():
     if not BOT_TOKEN:
         raise RuntimeError("Не задан BOT_TOKEN. Добавь токен в переменные окружения Bothost.")
@@ -648,6 +703,11 @@ async def main():
     monitors = [asyncio.create_task(payment_monitor(bot)), asyncio.create_task(subscription_monitor(bot))]
     if CONFIGURED_DB_PATH:
         monitors.append(asyncio.create_task(database_backup_monitor(Path(CONFIGURED_DB_PATH))))
+        if os.getenv("VPN_CLEANUP_MODE") == "dry-run":
+            monitors.append(asyncio.create_task(database_cleanup_audit(Path(CONFIGURED_DB_PATH))))
+        if os.getenv("VPN_HEALTH_ENABLED") == "1":
+            port = int(os.environ["PORT"])
+            monitors.append(asyncio.create_task(serve_health(bot, get_inbounds, Path(CONFIGURED_DB_PATH), port)))
     try:
         logger.info("Бот запускается")
         await dp.start_polling(bot)

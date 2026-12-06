@@ -1,9 +1,4 @@
-# Изменения
+# Changelog
 
-## development
-
-- Четыре тарифа и фиксированные цены шести апгрейдов.
-- Продления и реферальные бонусы с сохранением целевого срока.
-- Реферальные ссылки, статистика и сообщения об окончании подписки.
-- Локальные тесты SQLite, Platega, Telegram и H1 с имитацией API.
-- Выбор активных VLESS-инбаундов и скрипты для снимков SQLite и мониторинга.
+- Introduced referral tokens, payment callback throttling, and an expiry audit mode.
+- Added checks for source security, dependencies, and committed secrets.

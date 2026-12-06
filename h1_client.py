@@ -1,6 +1,6 @@
 import os
 from typing import Any
-from urllib.parse import quote
+from urllib.parse import quote, urlsplit
 import aiohttp
 
 H1_PANEL_API_URL = os.getenv("H1_PANEL_API_URL", "").rstrip("/")
@@ -17,8 +17,9 @@ class H1NotFound(H1APIError):
 
 
 def _check_config() -> None:
-    if not H1_PANEL_API_URL:
-        raise H1APIError("Не задана переменная H1_PANEL_API_URL")
+    address = urlsplit(H1_PANEL_API_URL)
+    if address.scheme != "https" or not address.hostname or address.username or address.query or address.fragment:
+        raise H1APIError("H1_PANEL_API_URL должен быть адресом HTTPS без параметров и учётных данных")
     if not H1_PANEL_API_TOKEN:
         raise H1APIError("Не задана переменная H1_PANEL_API_TOKEN")
 
@@ -42,25 +43,23 @@ async def _request(
     try:
         async with aiohttp.ClientSession(timeout=timeout) as session:
             async with session.request(
-                method, url, headers=headers, json=json_body, ssl=True
+                method, url, headers=headers, json=json_body, ssl=True, allow_redirects=False
             ) as response:
                 try:
                     data = await response.json(content_type=None)
                 except (aiohttp.ContentTypeError, ValueError):
                     data = {}
 
-                if response.status >= 400:
-                    detail = data.get("error") if isinstance(data, dict) else None
+                if not 200 <= response.status < 300:
                     error_type = H1NotFound if response.status == 404 else H1APIError
                     raise error_type(
                         f"H1 API вернул HTTP {response.status}"
-                        + (f": {detail}" if detail else "")
                     )
 
                 if not isinstance(data, dict):
                     raise H1APIError("H1 API вернул неожиданный формат ответа")
                 if data.get("ok") is False:
-                    raise H1APIError(str(data.get("error") or "Ошибка H1 API"))
+                    raise H1APIError("H1 API отклонил запрос")
                 return data
     except H1APIError:
         raise

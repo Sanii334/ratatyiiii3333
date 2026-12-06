@@ -1,7 +1,7 @@
-# Воздух VPN
+# Telegram subscription service
 
-Telegram-бот управляет подписками H1/VLESS и подтверждает платежи через Platega.
+Python service for subscription management and payment reconciliation.
 
-Установи зависимости командой `python -m pip install -r requirements.txt`. Запусти офлайн-тесты командой `python -m ops.run_tests`. После 30 секунд выводятся стеки потоков. Общий предел составляет 120 секунд.
+## Development
 
-Для запуска требуется защищённая конфигурация из .env.example. Порядок выпуска и резервирования описан в OPERATIONS.md.
+Use Python 3.11. Install dependencies with "python -m pip install -r requirements.txt". Run "python -m ops.run_tests" for tests with temporary SQLite and mocked integrations. Configuration keys are listed in .env.example.

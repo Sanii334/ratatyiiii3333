@@ -1,3 +1,4 @@
+import asyncio
 import tempfile
 import unittest
 from datetime import datetime, timedelta, timezone
@@ -10,6 +11,7 @@ import database
 import platega_client
 from tariffs import TARIFFS, upgrade_price
 from ops.sqlite_backup import backup
+from ops.cleanup_audit import classify
 from ops.verify_restore import verify
 
 
@@ -195,11 +197,57 @@ class OfflineBotTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(bot.expiry_seconds(await database.get_subscription(90)), target)
 
     async def test_ineligible_inviter_does_not_earn_reward(self):
-        await self.save_plan(90, 2, bot.TRIAL_TARIFF)
+        await self.save_plan(90, 2)
         await database.register_referral(42, 90)
+        await self.save_plan(90, -1)
         await bot.process_payment("test-payment", 42)
         self.assertEqual(await database.pending_referrals(), [])
         self.assertEqual(tuple(await database.referral_counts(90)), (1, 1, 0))
+
+    async def test_opaque_and_legacy_refs_do_not_replace_binding(self):
+        await self.save_plan(90, 2)
+        await self.save_plan(91, 2)
+        code = await database.referral_code(90)
+        self.assertEqual(await database.referral_code(90), code)
+        self.assertNotEqual(await database.referral_code(91), code)
+        self.assertNotIn("ref_90", code)
+        message = SimpleNamespace(from_user=SimpleNamespace(id=42), answer=AsyncMock())
+        await bot.start(message, SimpleNamespace(args=f"r_{code}"))
+        await bot.start(message, SimpleNamespace(args="ref_91"))
+        await database.register_referral(91, 91)
+        self.assertEqual(tuple(await database.referral_counts(90)), (1, 0, 0))
+        self.assertEqual(tuple(await database.referral_counts(91)), (0, 0, 0))
+
+    async def test_referral_eligibility_survives_a_provisioning_error(self):
+        await self.save_plan(90, 2)
+        await database.register_referral(42, 90)
+        self.h1.side_effect = bot.H1APIError("temporary failure")
+        with self.assertRaises(bot.H1APIError):
+            await bot.process_payment("test-payment", 42)
+        await self.save_plan(90, -1)
+        self.h1.side_effect = None
+        await bot.process_payment("test-payment", 42)
+        self.assertEqual(await database.pending_referrals(), [(42, 90)])
+
+    async def test_cleanup_audit_does_not_touch_profiles(self):
+        await self.save_plan(90, 2)
+        await self.save_plan(91, -2.5)
+        await self.save_plan(92, -4)
+        await self.save_plan(42, -4)
+        counts = await asyncio.to_thread(classify, Path(database.DB_NAME))
+        self.assertEqual(counts, {
+            "active": 1, "expired_48_to_72h": 1, "pending_payment": 1,
+            "requires_h1_ownership_and_replica_verification": 1,
+        })
+        self.assertEqual((await database.get_subscription(92))["vpn_client_id"], "existing-uuid")
+
+    async def test_rejects_foreign_payment_payload_and_callback_owner(self):
+        self.assertEqual((await bot.process_payment("test-payment", 43))["status"], "not_found")
+        self.platega.assert_not_awaited()
+        self.transaction["payload"] = "vozduh:999:3:30"
+        with self.assertRaises(bot.PlategaAPIError):
+            await bot.process_payment("test-payment", 42)
+        self.h1.assert_not_awaited()
 
     async def test_notices_are_deduplicated_and_follow_new_expiry(self):
         await self.save_plan(42, 2)

@@ -1,5 +1,3 @@
-# Архитектура
+# Architecture
 
-bot.py обрабатывает Telegram-события и запускает фоновые проверки оплаты, бонусов и напоминаний. tariffs.py задаёт цены. database.py хранит платежи, подписки, одноразовые привязки и целевые сроки. h1_client.py работает с API основной панели. platega_client.py выполняет запросы к платёжной системе.
-
-Целевой срок хранится до PATCH H1. Повтор после тайм-аута использует прежний Unix timestamp. SQLite сохраняет даты подписок в ISO 8601 для совместимости с существующей базой. Бот рассчитан на один процесс polling. Фоновые операции и пользовательские платежи сериализуются по пользователю внутри процесса. Ограничение уникальности удерживает один незавершённый целевой срок на пользователя в базе.
+The asynchronous Telegram interface calls separate payment and subscription API clients. SQLite stores subscription states, orders, trial claims, and referral decisions. CI runs tests against isolated test data and mocks all external integrations.

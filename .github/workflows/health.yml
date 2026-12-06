@@ -1,0 +1,21 @@
+name: Service health
+
+on:
+  schedule:
+    - cron: '17,47 * * * *'
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  probe:
+    if: ${{ vars.SERVICE_HEALTH_URL != '' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    env:
+      SERVICE_HEALTH_URL: ${{ vars.SERVICE_HEALTH_URL }}
+    steps:
+      - name: Check readiness over HTTPS
+        run: |
+          status=$(curl --proto '=https' --fail --silent --output /dev/null --write-out '%{http_code}' --retry 2 --max-time 15 -- "$SERVICE_HEALTH_URL")
+          test "$status" = 200
