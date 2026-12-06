@@ -9,4 +9,4 @@ RUN python -m pip install --no-cache-dir -r requirements.txt && python -m pip ch
 COPY bot.py database.py h1_client.py platega_client.py tariffs.py ./
 COPY ops/ ./ops/
 
-CMD ["sh", "-ec", "if [ \"${VOZDUH_DB_PATH:-}\" = /app/data/.release-hold-20261206.sqlite ]; then exec python /app/data/vozduh_preflight.py; fi; exec python bot.py"]
+CMD ["python", "bot.py"]

@@ -4,6 +4,7 @@ import os
 import sqlite3
 import tempfile
 from contextlib import closing
+from datetime import date
 from pathlib import Path
 
 
@@ -21,6 +22,19 @@ def backup(source: Path, destination: Path) -> None:
         os.link(temporary, destination)
     finally:
         temporary.unlink(missing_ok=True)
+
+
+def backup_daily(source: Path, day: date) -> bool:
+    directory = source.parent / "backups"
+    directory.mkdir(mode=0o700, exist_ok=True)
+    destination = directory / f"{day.isoformat()}.db"
+    if destination.exists():
+        return False
+    try:
+        backup(source, destination)
+    except FileExistsError:
+        return False
+    return True
 
 
 if __name__ == "__main__":

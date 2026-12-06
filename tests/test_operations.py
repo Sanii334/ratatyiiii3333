@@ -2,9 +2,10 @@ import sqlite3
 import tempfile
 import unittest
 from contextlib import closing
+from datetime import date
 from pathlib import Path
 
-from ops.sqlite_backup import backup
+from ops.sqlite_backup import backup, backup_daily
 
 
 class SQLiteBackupTests(unittest.TestCase):
@@ -30,3 +31,18 @@ class SQLiteBackupTests(unittest.TestCase):
             with self.assertRaises(sqlite3.OperationalError):
                 backup(source, destination)
             self.assertEqual(list(Path(directory).iterdir()), [])
+
+    def test_daily_backup_does_not_replace_existing_snapshot(self):
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory) / "live.db"
+            day = date(2026, 12, 6)
+            with closing(sqlite3.connect(source)) as live:
+                live.execute("CREATE TABLE sample (value INTEGER)")
+                live.execute("INSERT INTO sample VALUES (1)")
+                live.commit()
+                self.assertTrue(backup_daily(source, day))
+                live.execute("INSERT INTO sample VALUES (2)")
+                live.commit()
+                self.assertFalse(backup_daily(source, day))
+            with closing(sqlite3.connect(source.parent / "backups" / "2026-12-06.db")) as snapshot:
+                self.assertEqual(snapshot.execute("SELECT value FROM sample").fetchall(), [(1,)])

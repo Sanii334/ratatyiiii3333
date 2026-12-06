@@ -5,6 +5,7 @@ import math
 from tariffs import SUBSCRIPTION_DAYS, TARIFFS, upgrade_price
 from decimal import Decimal, InvalidOperation
 from datetime import datetime, timezone
+from pathlib import Path
 from urllib.parse import urlencode
 
 from aiogram import Bot, Dispatcher, F
@@ -14,7 +15,7 @@ from aiogram.filters.command import CommandObject
 from aiogram.types import Message, CallbackQuery, ReplyKeyboardMarkup, KeyboardButton, InlineKeyboardMarkup, InlineKeyboardButton
 
 from database import (
-    init_db, get_subscription, save_subscription, upgrade_subscription_devices,
+    CONFIGURED_DB_PATH, init_db, get_subscription, save_subscription, upgrade_subscription_devices,
     save_payment, get_payment, get_pending_payments, update_payment_status,
     claim_payment_issuance, finish_payment_issuance, fail_payment_issuance,
     claim_trial, finish_trial_claim, cancel_trial_claim, expiry_target, register_referral, referral_counts,
@@ -25,6 +26,7 @@ from h1_client import (
     get_inbounds, update_client_device_limit, update_client_expiry
 )
 from platega_client import MERCHANT_ID, PlategaAPIError, create_payment, get_transaction, is_configured as platega_is_configured
+from ops.sqlite_backup import backup_daily
 
 BOT_TOKEN = os.getenv("BOT_TOKEN")
 
@@ -601,6 +603,18 @@ async def subscription_monitor(bot: Bot):
             logger.warning("Ошибка фоновой проверки подписок: %s", type(exc).__name__)
         await asyncio.sleep(60)
 
+
+async def database_backup_monitor(path: Path):
+    while True:
+        day = datetime.now(timezone.utc).date()
+        try:
+            if await asyncio.to_thread(backup_daily, path, day):
+                logger.info("Проверенная резервная копия SQLite сохранена за %s", day)
+        except Exception as exc:
+            logger.error("Ошибка резервного копирования SQLite: %s", type(exc).__name__)
+        await asyncio.sleep(3600)
+
+
 async def main():
     if not BOT_TOKEN:
         raise RuntimeError("Не задан BOT_TOKEN. Добавь токен в переменные окружения Bothost.")
@@ -608,6 +622,8 @@ async def main():
     await check_h1_on_startup()
     bot = Bot(token=BOT_TOKEN)
     monitors = [asyncio.create_task(payment_monitor(bot)), asyncio.create_task(subscription_monitor(bot))]
+    if CONFIGURED_DB_PATH:
+        monitors.append(asyncio.create_task(database_backup_monitor(Path(CONFIGURED_DB_PATH))))
     try:
         logger.info("Бот запускается")
         await dp.start_polling(bot)
