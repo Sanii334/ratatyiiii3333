@@ -11,6 +11,11 @@ H1_API_TIMEOUT_SECONDS = float(os.getenv("H1_API_TIMEOUT_SECONDS", "15"))
 class H1APIError(RuntimeError):
     pass
 
+
+class H1NotFound(H1APIError):
+    pass
+
+
 def _check_config() -> None:
     if not H1_PANEL_API_URL:
         raise H1APIError("Не задана переменная H1_PANEL_API_URL")
@@ -46,7 +51,8 @@ async def _request(
 
                 if response.status >= 400:
                     detail = data.get("error") if isinstance(data, dict) else None
-                    raise H1APIError(
+                    error_type = H1NotFound if response.status == 404 else H1APIError
+                    raise error_type(
                         f"H1 API вернул HTTP {response.status}"
                         + (f": {detail}" if detail else "")
                     )
@@ -71,10 +77,8 @@ async def get_inbounds() -> list[dict[str, Any]]:
 async def get_client(name: str) -> dict[str, Any] | None:
     try:
         data = await _request("GET", f"/clients/{quote(name, safe='')}")
-    except H1APIError as exc:
-        if "HTTP 404" in str(exc):
-            return None
-        raise
+    except H1NotFound:
+        return None
     client = data.get("client")
     return client if isinstance(client, dict) else data
 

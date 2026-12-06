@@ -22,7 +22,7 @@ from database import (
     pending_referrals, finish_referral, due_notices, record_notice
 )
 from h1_client import (
-    H1APIError, H1_INBOUND_ID, create_vpn_client, get_client,
+    H1APIError, H1NotFound, H1_INBOUND_ID, create_vpn_client, get_client,
     get_inbounds, update_client_device_limit, update_client_expiry
 )
 from platega_client import MERCHANT_ID, PlategaAPIError, create_payment, get_transaction, is_configured as platega_is_configured
@@ -109,6 +109,19 @@ def get_tariff_by_name(name: str) -> dict | None:
     return None
 
 # --- ПЛАТЕЖИ И ВЫДАЧА ---
+async def create_paid_client(user_id: int, days: int, devices: int):
+    try:
+        return await create_vpn_client(user_id=user_id, days=days, device_limit=devices)
+    except H1APIError as exc:
+        if "уже существует" not in str(exc):
+            raise
+        client = await get_client(f"tg_{user_id}")
+        existing_devices = client.get("device_limit") if client else None
+        if existing_devices is None or int(existing_devices) != devices:
+            raise
+        return client
+
+
 async def issue_subscription_after_verified_payment(*, payment_id: str, user_id: int, username: str | None, tariff: str, devices: int, days: int):
     if not payment_id or not payment_id.strip():
         raise ValueError("Не указан ID подтверждённого платежа")
@@ -121,27 +134,37 @@ async def issue_subscription_after_verified_payment(*, payment_id: str, user_id:
     try:
         subscription = await get_subscription(user_id)
         if subscription and subscription.get("vpn_client_id"):
+            previous_expiry = expiry_seconds(subscription)
+            now = int(datetime.now(timezone.utc).timestamp())
             target = await expiry_target(
                 f"payment:{payment_id}", user_id,
-                max(expiry_seconds(subscription), int(datetime.now(timezone.utc).timestamp())) + days * 86400,
+                max(previous_expiry, now) + days * 86400,
             )
-            await update_client_expiry(f"tg_{user_id}", target, devices)
+            client_name = f"tg_{user_id}"
+            try:
+                client = await update_client_expiry(client_name, target, devices)
+            except H1NotFound:
+                if previous_expiry > now:
+                    raise
+                await create_paid_client(user_id, days, devices)
+                client = await update_client_expiry(client_name, target, devices)
+
+            client_id = subscription["vpn_client_id"]
+            subscription_key = subscription["vpn_key"]
+            if previous_expiry <= now:
+                panel_id = client.get("uuid") or client.get("id")
+                subscription_key = client.get("subscription_url") or client.get("sub_url")
+                if not panel_id or not isinstance(subscription_key, str) or not subscription_key.startswith("https://"):
+                    raise H1APIError("H1 не вернул идентификатор и HTTPS-ссылку продлённой подписки")
+                client_id = str(panel_id)
             expires_at = await save_subscription(
                 user_id=user_id, username=username, tariff=tariff, devices=devices, days=days,
-                vpn_client_id=subscription["vpn_client_id"], vpn_key=subscription["vpn_key"],
+                vpn_client_id=client_id, vpn_key=subscription_key,
                 expires_at=expiry_iso(target),
             )
             await finish_payment_issuance(payment_id)
-            return {"issued": True, "subscription_url": subscription["vpn_key"], "expires_at": expires_at}
-        try:
-            client = await create_vpn_client(user_id=user_id, days=days, device_limit=devices)
-        except H1APIError as exc:
-            if "уже существует" not in str(exc):
-                raise
-            client = await get_client(f"tg_{user_id}")
-            existing_devices = client.get("device_limit") if client else None
-            if client is None or existing_devices is None or int(existing_devices) != devices:
-                raise
+            return {"issued": True, "subscription_url": subscription_key, "expires_at": expires_at}
+        client = await create_paid_client(user_id, days, devices)
         
         subscription_key = client.get("subscription_url") or client.get("sub_url")
         client_id = client.get("uuid") or client.get("id") or f"tg_{user_id}"
@@ -404,14 +427,15 @@ async def my_subscription(message: Message):
         await message.answer("📱 Моя подписка\n\nАктивная подписка пока не найдена.", reply_markup=main_keyboard)
         return
 
+    is_current = expiry_seconds(subscription) > datetime.now(timezone.utc).timestamp()
     details = [
         "📱 Моя подписка", "",
-        f"Статус: {'действует' if expiry_seconds(subscription) > datetime.now(timezone.utc).timestamp() else 'истекла'}",
+        f"Статус: {'действует' if is_current else 'истекла'}",
         f"Тариф: {subscription.get('tariff') or 'не указан'}",
         f"Устройства: {subscription.get('devices') or 'не указано'}",
         f"Действует до: {expiry_iso(expiry_seconds(subscription))[:10]}"
     ]
-    if subscription.get("vpn_key"):
+    if is_current and subscription.get("vpn_key"):
         details.extend(["", "🔑 Ссылка на подключение:", subscription["vpn_key"]])
 
     # Проверяем возможность апгрейда

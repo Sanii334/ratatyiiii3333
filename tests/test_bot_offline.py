@@ -119,10 +119,38 @@ class OfflineBotTests(unittest.IsolatedAsyncioTestCase):
     async def test_expired_renewal_starts_now(self):
         await self.save_plan(42, -3)
         before = int(datetime.now(timezone.utc).timestamp()) + 30 * 86400
-        with patch.object(bot, "update_client_expiry") as update:
+        with patch.object(bot, "update_client_expiry", return_value={
+            "uuid": "existing-uuid", "subscription_url": "https://example.invalid/existing",
+        }) as update:
             await bot.process_payment("test-payment", 42)
         self.assertGreaterEqual(update.await_args.args[1], before)
         self.assertLessEqual(update.await_args.args[1], before + 2)
+
+    async def test_expired_legacy_client_is_reissued_once_on_current_panel(self):
+        await self.save_plan(42, -3)
+        current = {"uuid": "new-uuid", "subscription_url": "https://example.invalid/reissued"}
+        self.h1.return_value = current
+        with patch.object(bot, "update_client_expiry", side_effect=[
+            bot.H1NotFound("missing client"), bot.H1APIError("timeout"), current,
+        ]) as update:
+            with self.assertRaises(bot.H1APIError):
+                await bot.process_payment("test-payment", 42)
+            result = await bot.process_payment("test-payment", 42)
+        self.h1.assert_awaited_once_with(user_id=42, days=30, device_limit=3)
+        target = update.await_args.args[1]
+        self.assertEqual([call.args for call in update.await_args_list], [("tg_42", target, 3)] * 3)
+        saved = await database.get_subscription(42)
+        self.assertEqual(saved["vpn_client_id"], current["uuid"])
+        self.assertEqual(saved["vpn_key"], result["subscription_url"])
+        self.assertEqual(bot.expiry_seconds(saved), target)
+
+    async def test_missing_active_client_is_not_replaced(self):
+        await self.save_plan(42, 3)
+        with patch.object(bot, "update_client_expiry", side_effect=bot.H1NotFound("missing client")):
+            with self.assertRaises(bot.H1NotFound):
+                await bot.process_payment("test-payment", 42)
+        self.h1.assert_not_awaited()
+        self.assertEqual((await database.get_subscription(42))["vpn_client_id"], "existing-uuid")
 
     async def test_trial_is_created_once_and_paid_purchase_reuses_client(self):
         message = SimpleNamespace(from_user=SimpleNamespace(id=42, username=None), answer=AsyncMock())
