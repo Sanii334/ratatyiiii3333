@@ -34,15 +34,24 @@ CREATE TABLE IF NOT EXISTS lte_control (
     admission_suspended INTEGER NOT NULL DEFAULT 0
 );
 INSERT OR IGNORE INTO lte_control(singleton) VALUES(1);
-CREATE VIEW IF NOT EXISTS lte_eligible_subscriptions AS
+DROP VIEW IF EXISTS lte_eligible_subscriptions;
+CREATE VIEW lte_eligible_subscriptions AS
     SELECT s.user_id, s.vpn_client_id,
            CASE WHEN EXISTS (
+               SELECT 1 FROM service_entitlements e WHERE e.user_id=s.user_id
+                 AND e.profile_uuid=s.vpn_client_id AND e.expires_at > unixepoch()
+           ) OR EXISTS (
                SELECT 1 FROM payments p JOIN payment_issuance i ON i.payment_id = p.transaction_id
                WHERE p.user_id = s.user_id AND p.kind = 'subscription' AND p.status = 'issued'
                  AND i.user_id = s.user_id AND i.status = 'completed'
+                 AND NOT EXISTS (SELECT 1 FROM payment_refund_observations f
+                                 WHERE f.transaction_id=p.transaction_id AND f.status='full')
            ) THEN 'paid'
            WHEN EXISTS (
                SELECT 1 FROM trial_claims t WHERE t.user_id = s.user_id AND t.status = 'claimed'
+           ) AND NOT EXISTS (
+               SELECT 1 FROM payments p JOIN payment_issuance i ON i.payment_id=p.transaction_id
+               WHERE p.user_id=s.user_id AND p.kind='subscription' AND i.status='completed'
            ) THEN 'trial' END AS tier
     FROM subscriptions s WHERE s.status = 'active' AND COALESCE(s.vpn_client_id, '') != ''
       AND CASE WHEN s.expires_at NOT GLOB '*[^0-9]*' THEN CAST(s.expires_at AS INTEGER)

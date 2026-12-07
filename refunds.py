@@ -29,6 +29,14 @@ CREATE TABLE IF NOT EXISTS payment_refund_revocations (
     user_id INTEGER NOT NULL,
     revoked_at INTEGER NOT NULL
 );
+CREATE TABLE IF NOT EXISTS service_entitlements (
+    user_id INTEGER PRIMARY KEY,
+    profile_uuid TEXT NOT NULL,
+    tariff TEXT NOT NULL,
+    devices INTEGER NOT NULL,
+    expires_at INTEGER NOT NULL,
+    granted_at INTEGER NOT NULL
+);
 """
 
 
@@ -123,6 +131,8 @@ async def revoke_if_no_rights_remain(path, user_id, *, now):
             JOIN managed_vpn_profiles v ON v.user_id = s.user_id AND v.uuid = s.vpn_client_id
             WHERE s.user_id = ? AND s.status = 'active' AND v.state = 'live'
               AND NOT EXISTS (SELECT 1 FROM payment_refund_revocations x WHERE x.transaction_id=?)
+              AND NOT EXISTS (SELECT 1 FROM service_entitlements e WHERE e.user_id=s.user_id
+                              AND e.profile_uuid=s.vpn_client_id AND e.expires_at > ?)
               AND NOT EXISTS (
                     SELECT 1 FROM payments p WHERE p.user_id=s.user_id AND (
                         p.status IN ('pending','confirmed','processing') OR
@@ -135,7 +145,7 @@ async def revoke_if_no_rights_remain(path, user_id, *, now):
               AND NOT EXISTS (SELECT 1 FROM referrals r WHERE r.inviter_id=s.user_id AND r.state IN ('pending','rewarded'))
               AND NOT EXISTS (SELECT 1 FROM subscription_expiry_targets t WHERE t.user_id=s.user_id
                               AND t.applied=0 AND t.operation_id!=?)
-        """, (user_id, transaction_id, now, now, operation))
+        """, (user_id, transaction_id, now, now, now, operation))
         if not row or row[1] not in {tariff["name"] for tariff in TARIFFS.values()}:
             return False
         uuid = row[0]

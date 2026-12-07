@@ -11,6 +11,7 @@ import database
 import lte
 import refunds
 import trial_campaign
+from ops import preserve_owner_access
 from platega_client import PlategaAPIError
 
 
@@ -118,3 +119,29 @@ class CampaignAndRefunds(unittest.IsolatedAsyncioTestCase):
         with closing(sqlite3.connect(self.path)) as db:
             self.assertEqual(db.execute("SELECT status FROM subscriptions").fetchone(), ("revoked",))
             self.assertEqual(db.execute("SELECT COUNT(*) FROM trial_claims").fetchone(), (1,))
+
+    async def test_owner_right_and_refund_are_atomic_and_independent(self):
+        self.add_trial(11)
+        self.add_paid()
+        with closing(sqlite3.connect(self.path)) as db, db:
+            db.execute("UPDATE subscriptions SET tariff='Старт', expires_at=? WHERE user_id=11", (str(self.now + 3600),))
+            db.execute("INSERT INTO managed_vpn_profiles(user_id,uuid) VALUES (11,'test-uuid')")
+        transaction = {"id": "txn", "mechantId": "merchant", "status": "CHARGEBACKED",
+                       "paymentDetails": {"amount": 81, "currency": "RUB"}}
+        with (
+            patch.object(preserve_owner_access, "MERCHANT_ID", "merchant"),
+            patch.object(preserve_owner_access, "get_client", new_callable=AsyncMock, return_value={"uuid": "test-uuid"}),
+            patch.object(preserve_owner_access, "get_transaction", new_callable=AsyncMock, return_value=transaction),
+        ):
+            with self.assertRaises(RuntimeError):
+                await preserve_owner_access.preserve(self.path, 11, 4, now=self.now)
+            for _ in range(2):
+                self.assertEqual(await preserve_owner_access.preserve(self.path, 11, 1, now=self.now), 1)
+        with patch.object(refunds, "get_replica_nodes", new_callable=AsyncMock) as read_nodes:
+            self.assertFalse(await refunds.revoke_if_no_rights_remain(self.path, 11, now=self.now))
+            read_nodes.assert_not_awaited()
+        self.assertEqual(await lte.eligible_profile(self.path, 11), ("test-uuid", "paid"))
+        with closing(sqlite3.connect(self.path)) as db:
+            self.assertEqual(db.execute("SELECT status FROM payments").fetchone(), ("issued",))
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM payment_refund_observations").fetchone(), (1,))
+            self.assertEqual(db.execute("SELECT expires_at FROM service_entitlements").fetchone(), (self.now + 3600,))
