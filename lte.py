@@ -2,6 +2,7 @@
 import logging
 import os
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from time import time
 
 import aiosqlite
@@ -9,6 +10,7 @@ import aiosqlite
 from h1_client import H1APIError, get_client, get_client_replica, set_lte_limit
 
 logger = logging.getLogger(__name__)
+PACKAGE_BYTES = 100_000_000_000
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS lte_allocations (
@@ -56,11 +58,12 @@ class Config:
         if (
             not self.node or not self.users or len(set(self.users)) != len(self.users)
             or any(user <= 0 or user == self.admin for user in self.users)
-            or self.available < 0
+            or not 0 <= self.available <= PACKAGE_BYTES
             or min(self.balance_checked_at, self.buffer, self.admin, self.h1_unit,
                    self.trial, self.paid, self.low, self.balance_max_age) <= 0
             or self.interval < 15 or not (self.trial < self.paid <= self.paid_pool)
             or self.trial > self.trial_pool or self.reserve < 0
+            or self.paid_pool + self.trial_pool + self.reserve > PACKAGE_BYTES
         ):
             raise ValueError("Некорректная конфигурация LTE")
 
@@ -253,6 +256,66 @@ def subscription_userinfo(*, upload, download, total, expire):
     if any(type(value) is not int or value < 0 for value in (upload, download, total, expire)) or not total or not expire:
         raise ValueError("Нужны проверенные счётчики LTE, квота и срок подписки")
     return f"upload={upload}; download={download}; total={total}; expire={expire}"
+
+
+def subscription_traffic_headers(*, used, total, expire, directions=None):
+    """Render LTE metadata for an existing subscription response with trusted counters."""
+    if any(type(value) is not int for value in (used, total, expire)) or used < 0 or min(total, expire) <= 0:
+        raise ValueError("Нужны подтверждённые данные об LTE")
+    headers = {"announce": f"LTE: {used / 1_000_000:g} MB used of {total / 1_000_000:g} MB"}
+    if directions is not None:
+        upload, download = directions
+        info = subscription_userinfo(upload=upload, download=download, total=total, expire=expire)
+        if upload + download != used:
+            raise ValueError("Сумма направлений не совпадает с общим счётчиком LTE")
+        headers["subscription-userinfo"] = info
+    return headers
+
+
+async def admin_report(path, *, now, config):
+    async with aiosqlite.connect(path) as db:
+        async with db.execute("""
+            SELECT tier, COUNT(*), SUM(bytes) FROM lte_allocations GROUP BY tier
+        """) as cursor:
+            allocations = {tier: (count, amount) for tier, count, amount in await cursor.fetchall()}
+        used, applied = await one(db, "SELECT COALESCE(SUM(used_bytes), 0), COALESCE(SUM(applied_quota), 0) FROM lte_usage")
+        frozen, = await one(db, "SELECT admission_suspended FROM lte_control")
+    trial_count, trial = allocations.get("trial", (0, 0))
+    paid_count, paid = allocations.get("paid", (0, 0))
+    reserved = trial + paid
+    report = [
+        "Сводка LTE",
+        f"Размер пакета: {PACKAGE_BYTES:,} байт",
+        f"Учтённый расход профилей: {used:,} байт",
+        f"Зарезервировано: {reserved:,} байт (пробные {trial_count} / {trial:,}, платные {paid_count} / {paid:,})",
+        f"Подтверждено лимитами H1: {applied:,} байт",
+    ]
+    try:
+        balance = config.available if config else int(os.environ["LTE_PROVIDER_AVAILABLE_BYTES"])
+        checked = config.balance_checked_at if config else int(os.environ["LTE_BALANCE_CHECKED_AT"])
+        max_age = config.balance_max_age if config else int(os.getenv("LTE_BALANCE_MAX_AGE_SECONDS", "86400"))
+        if not 0 <= balance <= PACKAGE_BYTES or not 0 < checked <= now or max_age <= 0:
+            raise ValueError("Недопустимый снимок остатка LTE")
+    except (KeyError, ValueError):
+        report.append("Точный остаток и расход у провайдера: неизвестны")
+    else:
+        timestamp = datetime.fromtimestamp(checked, timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+        freshness = " · данные устарели" if now - checked > max_age else ""
+        report.extend([
+            f"Остаток у провайдера: {balance:,} байт ({timestamp}{freshness})",
+            f"Израсходовано из пакета: {PACKAGE_BYTES - balance:,} байт ({timestamp}{freshness})",
+        ])
+        if config:
+            headroom = 0 if frozen or freshness else max(0, balance - config.reserve - config.buffer - reserved)
+            report.extend([
+                f"Резерв: {config.reserve:,} байт. Буфер: {config.buffer:,} байт",
+                f"Свободно для новых квот до проверки отдельных пулов: {headroom:,} байт",
+            ])
+    if frozen:
+        report.append("Начисления приостановлены до сверки H1.")
+    elif config is None:
+        report.append("Автоматическое начисление выключено.")
+    return "\n".join(report)
 
 
 async def monitor_once(path, config, bot):

@@ -6,9 +6,11 @@ from contextlib import closing
 from dataclasses import replace
 from pathlib import Path
 from time import time
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 import database
+import bot
 import h1_client
 import lte
 
@@ -145,3 +147,48 @@ class LTEAccounting(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(h1_client.H1APIError):
             lte.panel_sample({"uuid": "uuid1", "bs_used_bytes": 10, "bs_limit_bytes": 20, "bs_blocked": False},
                              {"uuid": "uuid1", "bs_used_local_bytes": 8}, "uuid1")
+
+    def test_aggregate_metadata_does_not_invent_directions(self):
+        self.assertEqual(lte.subscription_traffic_headers(used=80_000_000, total=100_000_000, expire=self.now),
+                         {"announce": "LTE: 80 MB used of 100 MB"})
+        with self.assertRaises(ValueError):
+            lte.subscription_traffic_headers(used=80, total=100, expire=self.now, directions=(20, 40))
+        headers = lte.subscription_traffic_headers(used=80, total=100, expire=self.now, directions=(20, 60))
+        self.assertEqual(headers["subscription-userinfo"], f"upload=20; download=60; total=100; expire={self.now}")
+
+    async def test_exact_package_boundary_with_reserve_and_buffer(self):
+        config = replace(self.config, available=lte.PACKAGE_BYTES)
+        with self.assertRaises(ValueError):
+            replace(config, available=lte.PACKAGE_BYTES + 1)
+        with self.assertRaises(ValueError):
+            replace(config, paid_pool=config.paid_pool + 1)
+        with closing(sqlite3.connect(self.path)) as db, db:
+            db.executemany("INSERT INTO lte_allocations VALUES (?, ?, ?)", [
+                (101, "trial", 9_000_000_000), (102, "paid", 79_900_000_000),
+            ])
+        await asyncio.gather(*(lte.reserve_quota(self.path, config, uid, "trial", f"uuid{uid}", now=self.now)
+                               for uid in (11, 12)))
+        reserved, = self.fetch("SELECT SUM(bytes) FROM lte_allocations")[0]
+        self.assertEqual(reserved + config.reserve + config.buffer, lte.PACKAGE_BYTES)
+
+    async def test_admin_summary_distinguishes_reserved_consumed_and_provider_balance(self):
+        await lte.reserve_quota(self.path, self.config, 11, "trial", "uuid1", now=self.now)
+        await lte.sample_and_plan(self.path, 11, "uuid1", 0, 0, False, now=self.now, admin=100)
+        await lte.sample_and_plan(self.path, 11, "uuid1", 50_000_000, 100_000_000, False, now=self.now, admin=100)
+        report = await lte.admin_report(self.path, now=self.now, config=self.config)
+        for value in ("50,000,000", "100,000,000", "99,000,000,000", "1,000,000,000"):
+            self.assertIn(value, report)
+        self.assertIn("данные устарели", await lte.admin_report(self.path, now=self.now + 86401, config=self.config))
+        with patch.dict("os.environ", {"LTE_PROVIDER_AVAILABLE_BYTES": ""}):
+            self.assertIn("неизвестны", await lte.admin_report(self.path, now=self.now, config=None))
+
+    async def test_admin_report_requires_same_user_and_private_chat(self):
+        message = SimpleNamespace(from_user=SimpleNamespace(id=100), chat=SimpleNamespace(id=-1), answer=AsyncMock())
+        with patch.dict("os.environ", {"LTE_ADMIN_CHAT_ID": "100"}), patch.object(
+            bot, "lte_admin_report", new_callable=AsyncMock, return_value="report"
+        ) as report:
+            await bot.show_lte_admin_report(message)
+            report.assert_not_awaited()
+            message.chat.id = 100
+            await bot.show_lte_admin_report(message)
+            message.answer.assert_awaited_once_with("report")

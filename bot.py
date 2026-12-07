@@ -13,7 +13,7 @@ from urllib.parse import urlencode
 
 from aiogram import BaseMiddleware, Bot, Dispatcher, F
 from aiogram.exceptions import TelegramForbiddenError
-from aiogram.filters import CommandStart
+from aiogram.filters import Command, CommandStart
 from aiogram.filters.command import CommandObject
 from aiogram.types import Message, CallbackQuery, ReplyKeyboardMarkup, KeyboardButton, InlineKeyboardMarkup, InlineKeyboardButton
 
@@ -33,7 +33,12 @@ from ops.sqlite_backup import backup_daily
 from ops.cleanup_audit import classify
 from ops.health import serve_health
 from ops.profile_cleanup import cleanup_expired_profiles, cleanup_incomplete
-from lte import Config as LTEConfig, monitor_once as check_lte, subscription_lines as lte_subscription_lines
+from lte import (
+    Config as LTEConfig,
+    admin_report as lte_admin_report,
+    monitor_once as check_lte,
+    subscription_lines as lte_subscription_lines,
+)
 
 BOT_TOKEN = os.getenv("BOT_TOKEN")
 
@@ -82,6 +87,19 @@ class PaymentCallbackLimit(BaseMiddleware):
 
 
 dp.callback_query.outer_middleware(PaymentCallbackLimit())
+
+
+@dp.message(Command("lte"), F.chat.type == "private")
+async def show_lte_admin_report(message: Message):
+    admin = os.getenv("LTE_ADMIN_CHAT_ID", "").strip()
+    if message.from_user is None or str(message.from_user.id) != admin or str(message.chat.id) != admin:
+        return
+    try:
+        report = await lte_admin_report(DB_NAME, now=int(time()), config=LTE_CONFIG)
+    except Exception as exc:
+        logger.warning("Не удалось прочитать сводку LTE: %s", type(exc).__name__)
+        report = "Сводка LTE временно недоступна."
+    await message.answer(report)
 
 
 def expiry_seconds(subscription):
