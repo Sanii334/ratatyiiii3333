@@ -64,6 +64,18 @@ class CampaignAndRefunds(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await trial_campaign.claim_mail(self.path, now=self.now), 11)
         self.assertIsNone(await trial_campaign.claim_mail(self.path, now=self.now))
 
+    async def test_restart_audience_includes_paid_and_referral_users_and_never_resends(self):
+        self.add_trial(11)
+        self.add_paid(12)
+        with closing(sqlite3.connect(self.path)) as db, db:
+            db.execute("INSERT INTO referrals(friend_id,inviter_id) VALUES (13,14)")
+        self.assertEqual(await trial_campaign.freeze_restart_audience(self.path), 4)
+        self.add_trial(15)
+        self.assertEqual(await trial_campaign.freeze_restart_audience(self.path), 4)
+        results = await asyncio.gather(*(trial_campaign.claim_mail(self.path, now=self.now) for _ in range(4)))
+        self.assertCountEqual(results, [11, 12, 13, 14])
+        self.assertIsNone(await trial_campaign.claim_mail(self.path, now=self.now))
+
     async def test_activation_reuses_profile_and_cannot_repeat(self):
         self.add_trial(11)
         await trial_campaign.freeze_cohort(self.path, now=self.now)
@@ -107,7 +119,8 @@ class CampaignAndRefunds(unittest.IsolatedAsyncioTestCase):
                 await trial_campaign.issue_replacement(self.path, self.config, 11, subscription, now=self.now)
             self.assertTrue(await trial_campaign.issue_replacement(self.path, self.config, 11, subscription, now=self.now + 1))
             self.assertFalse(await trial_campaign.issue_replacement(self.path, self.config, 11, subscription, now=self.now + 2))
-            create.assert_awaited_once_with(11, 3, 3)
+            create.assert_awaited_once_with(11, 3, 3, lte_limit_bytes=self.config.trial,
+                                            lte_bytes_per_gb=self.config.h1_unit)
         self.assertEqual(await trial_campaign.stats(self.path), (1, 1, 0))
         self.add_paid()
         with closing(sqlite3.connect(self.path)) as db, db:

@@ -16,10 +16,14 @@ class InboundSelectionTests(unittest.IsolatedAsyncioTestCase):
             patch.object(h1_client, "H1_INBOUND_ID", ""),
             patch.object(h1_client, "get_inbounds", return_value=inbounds),
             patch.object(h1_client, "get_client", return_value=None),
-            patch.object(h1_client, "_request", return_value={"client": {}}) as request,
+            patch.object(h1_client, "unfunded_lte_node", return_value="poland"),
+            patch.object(h1_client, "block_unfunded_lte") as block,
+            patch.object(h1_client, "_request", return_value={"client": {"uuid": "test"}}) as request,
         ):
             await h1_client.create_vpn_client(42, 30, 3)
         self.assertEqual(request.await_args.kwargs["json_body"]["inbound_ids"], ["ib_a", "ib_d"])
+        self.assertNotIn("bs", request.await_args.kwargs["json_body"]["channels"])
+        block.assert_awaited_once_with("tg_42", "test", "poland")
 
     async def test_stale_override_fails_before_create(self):
         with (
@@ -31,3 +35,15 @@ class InboundSelectionTests(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(h1_client.H1APIError):
                 await h1_client.create_vpn_client(42, 30, 3)
         request.assert_not_awaited()
+
+    async def test_lte_block_accepts_provider_details_without_an_inbound_field(self):
+        normal = {"uuid": "test", "channels": ["main", "reality"]}
+        with (
+            patch.object(h1_client, "get_client_replica", side_effect=[
+                {"uuid": "test", "channels": ["main", "reality", "bs"]}, normal,
+            ]),
+            patch.object(h1_client, "_request") as request,
+        ):
+            await h1_client.block_unfunded_lte("tg_42", "test", "poland")
+        request.assert_awaited_once_with("PATCH", "/fed/lproxy/poland/clients/tg_42",
+                                         json_body={"channels": ["main", "reality"], "inbound_ids": []})
