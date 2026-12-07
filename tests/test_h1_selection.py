@@ -40,10 +40,12 @@ class InboundSelectionTests(unittest.IsolatedAsyncioTestCase):
         normal = {"uuid": "test", "channels": ["main", "reality"]}
         with (
             patch.object(h1_client, "get_client_replica", side_effect=[
-                {"uuid": "test", "channels": ["main", "reality", "bs"]}, normal,
+                None, {"uuid": "test", "channels": ["main", "reality", "bs"]}, normal,
             ]),
+            patch.object(h1_client.asyncio, "sleep") as delay,
             patch.object(h1_client, "_request") as request,
         ):
             await h1_client.block_unfunded_lte("tg_42", "test", "poland")
         request.assert_awaited_once_with("PATCH", "/fed/lproxy/poland/clients/tg_42",
                                          json_body={"channels": ["main", "reality"], "inbound_ids": []})
+        delay.assert_awaited_once_with(1)
