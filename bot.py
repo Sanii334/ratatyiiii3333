@@ -740,7 +740,7 @@ async def refund_monitor(bot, admin):
 async def campaign_mail(bot):
     while user_id := await trial_campaign.claim_mail(DB_NAME, now=int(time())):
         try:
-            await bot.send_message(user_id, trial_campaign.NOTICE, reply_markup=campaign_keyboard())
+            await bot.send_message(user_id, trial_campaign.NOTICE, reply_markup=campaign_keyboard(), parse_mode="HTML")
         except Exception as exc:
             logger.warning("Сообщение кампании не подтверждено Telegram: %s", type(exc).__name__)
         await asyncio.sleep(0.1)

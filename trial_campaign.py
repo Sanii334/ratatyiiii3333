@@ -24,20 +24,26 @@ CREATE TABLE IF NOT EXISTS trial_campaign_replacements (
     user_id INTEGER PRIMARY KEY,
     new_uuid TEXT
 );
+CREATE TABLE IF NOT EXISTS restart_mail_audience (
+    user_id INTEGER PRIMARY KEY,
+    attempted_at INTEGER
+);
 """
 
-TITLE = "Обновить пробный период"
+TITLE = "Попробовать бесплатно"
 CALLBACK = "trial_campaign:activate"
-NOTICE = """☁️ Воздух VPN обновился!
+NOTICE = """☁️ <b>Большое обновление Воздух VPN!</b>
 
-В честь обновления мы дарим вам новый пробный период:
+Мы обновили инфраструктуру и клиентскую базу. Старые ссылки подключения больше не действуют.
+
+В честь обновления каждому пользователю снова доступен бесплатный пробный период!
 
 🎁 3 дня бесплатного VPN
 📶 100 МБ LTE-трафика
 🌍 5 безлимитных локаций
 📱 До 3 устройств
 
-Нажмите кнопку «Обновить пробный период», чтобы получить новую подписку.
+Нажмите кнопку ниже, чтобы получить новую подписку.
 
 Предложение доступно один раз."""
 
@@ -82,6 +88,25 @@ async def is_available(path, user_id):
         return bool(await one(db, """
             SELECT 1 FROM trial_campaign_members WHERE user_id = ? AND activated_at IS NULL
         """, (user_id,)))
+
+
+async def freeze_restart_audience(path):
+    """Freeze the full known Telegram audience once, independently of trial eligibility."""
+    async with aiosqlite.connect(path) as db:
+        await db.execute("BEGIN IMMEDIATE")
+        await db.execute("""
+            INSERT INTO restart_mail_audience(user_id)
+            SELECT user_id FROM (
+                SELECT user_id FROM subscriptions UNION SELECT user_id FROM trial_claims
+                UNION SELECT user_id FROM payments UNION SELECT user_id FROM payment_issuance
+                UNION SELECT user_id FROM referral_codes UNION SELECT inviter_id FROM referrals
+                UNION SELECT friend_id FROM referrals UNION SELECT user_id FROM trial_campaign_members
+            )
+            WHERE user_id > 0 AND NOT EXISTS (SELECT 1 FROM restart_mail_audience)
+        """)
+        count, = await one(db, "SELECT COUNT(*) FROM restart_mail_audience")
+        await db.commit()
+        return count
 
 
 async def claim(path, config, user_id, uuid, *, now, replacement=False):
@@ -270,11 +295,18 @@ async def activate(path, config, user_id, sub, *, now):
 async def claim_mail(path, *, now):
     async with aiosqlite.connect(path) as db:
         await db.execute("BEGIN IMMEDIATE")
-        row = await one(db, """
-            UPDATE trial_campaign_members SET mail_claimed_at=?
-            WHERE user_id=(SELECT MIN(user_id) FROM trial_campaign_members
-                           WHERE mail_claimed_at IS NULL AND activated_at IS NULL)
-            RETURNING user_id
-        """, (now,))
+        if await one(db, "SELECT 1 FROM restart_mail_audience LIMIT 1"):
+            row = await one(db, """
+                UPDATE restart_mail_audience SET attempted_at=?
+                WHERE user_id=(SELECT MIN(user_id) FROM restart_mail_audience WHERE attempted_at IS NULL)
+                RETURNING user_id
+            """, (now,))
+        else:
+            row = await one(db, """
+                UPDATE trial_campaign_members SET mail_claimed_at=?
+                WHERE user_id=(SELECT MIN(user_id) FROM trial_campaign_members
+                               WHERE mail_claimed_at IS NULL AND activated_at IS NULL)
+                RETURNING user_id
+            """, (now,))
         await db.commit()
         return row[0] if row else None
