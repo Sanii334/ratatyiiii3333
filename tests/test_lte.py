@@ -186,6 +186,10 @@ class LTEAccounting(unittest.IsolatedAsyncioTestCase):
         report = await lte.admin_report(self.path, now=self.now, config=self.config)
         for value in ("50,000,000", "100,000,000", "99,000,000,000", "1,000,000,000"):
             self.assertIn(value, report)
+        self.assertIn("пробные 1/1, платные 0/0", report)
+        self.purchase("sale", "subscription")
+        self.assertIn("пробные 0/0, платные 0/1",
+                      await lte.admin_report(self.path, now=self.now, config=self.config))
         self.assertIn("данные устарели", await lte.admin_report(self.path, now=self.now + 86401, config=self.config))
         with patch.dict("os.environ", {"LTE_PROVIDER_AVAILABLE_BYTES": ""}):
             self.assertIn("неизвестны", await lte.admin_report(self.path, now=self.now, config=None))

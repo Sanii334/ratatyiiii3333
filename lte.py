@@ -33,6 +33,19 @@ CREATE TABLE IF NOT EXISTS lte_control (
     admission_suspended INTEGER NOT NULL DEFAULT 0
 );
 INSERT OR IGNORE INTO lte_control(singleton) VALUES(1);
+CREATE VIEW IF NOT EXISTS lte_eligible_subscriptions AS
+    SELECT s.user_id, s.vpn_client_id,
+           CASE WHEN EXISTS (
+               SELECT 1 FROM payments p JOIN payment_issuance i ON i.payment_id = p.transaction_id
+               WHERE p.user_id = s.user_id AND p.kind = 'subscription' AND p.status = 'issued'
+                 AND i.user_id = s.user_id AND i.status = 'completed'
+           ) THEN 'paid'
+           WHEN EXISTS (
+               SELECT 1 FROM trial_claims t WHERE t.user_id = s.user_id AND t.status = 'claimed'
+           ) THEN 'trial' END AS tier
+    FROM subscriptions s WHERE s.status = 'active' AND COALESCE(s.vpn_client_id, '') != ''
+      AND CASE WHEN s.expires_at NOT GLOB '*[^0-9]*' THEN CAST(s.expires_at AS INTEGER)
+               ELSE unixepoch(s.expires_at) END > unixepoch();
 """
 
 
@@ -141,18 +154,7 @@ async def reserve_quota(path, config, user_id, tier, profile_uuid, *, now):
 async def eligible_profile(path, user_id):
     async with aiosqlite.connect(path) as db:
         return await one(db, """
-            SELECT s.vpn_client_id,
-                   CASE WHEN EXISTS (
-                       SELECT 1 FROM payments p JOIN payment_issuance i ON i.payment_id = p.transaction_id
-                       WHERE p.user_id = s.user_id AND p.kind = 'subscription' AND p.status = 'issued'
-                         AND i.user_id = s.user_id AND i.status = 'completed'
-                   ) THEN 'paid'
-                   WHEN EXISTS (
-                       SELECT 1 FROM trial_claims t WHERE t.user_id = s.user_id AND t.status = 'claimed'
-                   ) THEN 'trial' END
-            FROM subscriptions s WHERE s.user_id = ? AND s.status = 'active'
-              AND CASE WHEN s.expires_at NOT GLOB '*[^0-9]*' THEN CAST(s.expires_at AS INTEGER)
-                       ELSE unixepoch(s.expires_at) END > unixepoch()
+            SELECT vpn_client_id, tier FROM lte_eligible_subscriptions WHERE user_id = ?
         """, (user_id,))
 
 
@@ -285,8 +287,23 @@ async def admin_report(path, *, now, config):
             allocations = {tier: (count, amount) for tier, count, amount in await cursor.fetchall()}
         used, applied = await one(db, "SELECT COALESCE(SUM(used_bytes), 0), COALESCE(SUM(applied_quota), 0) FROM lte_usage")
         frozen, = await one(db, "SELECT admission_suspended FROM lte_control")
+        trial_quota = config.trial if config else 100_000_000
+        paid_quota = config.paid if config else 2_000_000_000
+        async with db.execute("""
+            SELECT e.tier, COUNT(*),
+                   SUM(CASE WHEN COALESCE(u.applied_quota, 0) >=
+                       CASE e.tier WHEN 'trial' THEN ? ELSE ? END
+                       AND u.suspended = 0 THEN 1 ELSE 0 END)
+            FROM lte_eligible_subscriptions e
+            LEFT JOIN lte_usage u ON u.user_id = e.user_id AND u.profile_uuid = e.vpn_client_id
+            WHERE e.tier IS NOT NULL
+            GROUP BY e.tier
+        """, (trial_quota, paid_quota)) as cursor:
+            eligible = {tier: (count, confirmed) for tier, count, confirmed in await cursor.fetchall()}
     trial_count, trial = allocations.get("trial", (0, 0))
     paid_count, paid = allocations.get("paid", (0, 0))
+    trial_eligible, trial_confirmed = eligible.get("trial", (0, 0))
+    paid_eligible, paid_confirmed = eligible.get("paid", (0, 0))
     reserved = trial + paid
     report = [
         "Сводка LTE",
@@ -294,6 +311,8 @@ async def admin_report(path, *, now, config):
         f"Учтённый расход профилей: {used:,} байт",
         f"Зарезервировано: {reserved:,} байт (пробные {trial_count} / {trial:,}, платные {paid_count} / {paid:,})",
         f"Подтверждено лимитами H1: {applied:,} байт",
+        f"Активные подписки с подтверждённой квотой: пробные {trial_confirmed}/{trial_eligible}, "
+        f"платные {paid_confirmed}/{paid_eligible}",
     ]
     try:
         balance = config.available if config else int(os.environ["LTE_PROVIDER_AVAILABLE_BYTES"])
