@@ -1,3 +1,4 @@
+import asyncio
 import os
 from decimal import Decimal
 from typing import Any
@@ -150,9 +151,16 @@ async def unfunded_lte_node() -> str:
 
 async def block_unfunded_lte(name: str, profile_uuid: str, node_id: str | None = None):
     node = node_id or await unfunded_lte_node()
-    client = await get_client_replica(name, node, strict=True)
-    if not client or client.get("uuid") != profile_uuid:
-        raise H1APIError("Польская реплика не подтвердила принадлежность профиля")
+    for delay in (0, 1, 2, 4, 6):
+        if delay:
+            await asyncio.sleep(delay)
+        client = await get_client_replica(name, node, strict=True)
+        if client is not None:
+            if client.get("uuid") != profile_uuid:
+                raise H1APIError("Польская реплика не подтвердила принадлежность профиля")
+            break
+    else:
+        raise H1APIError("Профиль ещё не поступил на польскую реплику")
     await _request("PATCH", client_endpoint(name, node),
                    json_body={"channels": list(ORDINARY_CHANNELS), "inbound_ids": []})
     client = await get_client_replica(name, node, strict=True)
