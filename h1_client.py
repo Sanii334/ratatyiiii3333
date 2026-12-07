@@ -17,11 +17,11 @@ class H1NotFound(H1APIError):
     client_missing = False
 
 
-def _check_config() -> None:
-    address = urlsplit(H1_PANEL_API_URL)
+def _check_config(url: str, token: str) -> None:
+    address = urlsplit(url)
     if address.scheme != "https" or not address.hostname or address.username or address.query or address.fragment:
         raise H1APIError("H1_PANEL_API_URL должен быть адресом HTTPS без параметров и учётных данных")
-    if not H1_PANEL_API_TOKEN:
+    if not token:
         raise H1APIError("Не задана переменная H1_PANEL_API_TOKEN")
 
 async def _request(
@@ -29,17 +29,19 @@ async def _request(
     endpoint: str,
     *,
     json_body: dict[str, Any] | None = None,
+    panel: tuple[str, str] | None = None,
 ) -> dict[str, Any]:
-    _check_config()
+    base_url, token = panel or (H1_PANEL_API_URL, H1_PANEL_API_TOKEN)
+    _check_config(base_url, token)
     headers = {
-        "Authorization": f"Bearer {H1_PANEL_API_TOKEN}",
+        "Authorization": f"Bearer {token}",
         "Accept": "application/json",
     }
     if json_body is not None:
         headers["Content-Type"] = "application/json"
 
     timeout = aiohttp.ClientTimeout(total=H1_API_TIMEOUT_SECONDS)
-    url = f"{H1_PANEL_API_URL}/{endpoint.lstrip('/')}"
+    url = f"{base_url.rstrip('/')}/{endpoint.lstrip('/')}"
 
     try:
         async with aiohttp.ClientSession(timeout=timeout) as session:
@@ -79,11 +81,18 @@ async def get_client(name: str) -> dict[str, Any] | None:
     return await get_client_replica(name)
 
 
-async def set_lte_limit(name: str, limit_bytes: int, bytes_per_gb: int) -> None:
+async def set_lte_limit(name: str, limit_bytes: int, bytes_per_gb: int, *, panel=None) -> None:
     if limit_bytes <= 0 or bytes_per_gb <= 0:
         raise ValueError("Для LTE нужен положительный индивидуальный лимит")
     gb = float(Decimal(limit_bytes) / Decimal(bytes_per_gb))
-    await _request("POST", f"{client_endpoint(name)}/h1cli", json_body={"bs_limit_gb": gb})
+    options = {"panel": panel} if panel else {}
+    await _request("POST", f"{client_endpoint(name)}/h1cli", json_body={"bs_limit_gb": gb}, **options)
+
+
+async def get_lte_node_client(name: str, panel: tuple[str, str]) -> dict[str, Any]:
+    data = await _request("GET", client_endpoint(name), panel=panel)
+    client = data.get("client")
+    return client if isinstance(client, dict) else data
 
 
 def client_endpoint(name: str, node_id: str | None = None) -> str:

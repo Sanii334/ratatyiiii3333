@@ -127,6 +127,42 @@ class LTEAccounting(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.fetch("SELECT user_id,event,sent_at IS NOT NULL FROM lte_notices"),
                          [(100, "low", 1)])
 
+    async def test_production_resumes_partial_write_and_keeps_existing_usage(self):
+        panel = ("https://replica.example.test/api", "fixture")
+        config = replace(self.config, users=(), replica=panel, overshoot=2_000_000, h1_unit=2**30)
+        primary = {"uuid": "uuid1", "bs_used_bytes": 0, "bs_limit_bytes": 0, "bs_blocked": False}
+        replica = {"uuid": "uuid1", "bs_used_local_bytes": 20_000_000, "bs_limit_bytes": 0, "bs_blocked": False}
+        fail = True
+
+        async def apply(name, target, unit, *, panel=None):
+            if panel:
+                if fail:
+                    raise h1_client.H1APIError("temporary replica outage")
+                replica["bs_limit_bytes"] = target
+            else:
+                primary["bs_limit_bytes"] = target
+
+        with (
+            patch.object(lte, "get_client", new_callable=AsyncMock, return_value=primary),
+            patch.object(lte, "get_lte_node_client", new_callable=AsyncMock, return_value=replica),
+            patch.object(lte, "set_lte_limit", new_callable=AsyncMock, side_effect=apply) as write,
+        ):
+            with self.assertRaises(h1_client.H1APIError):
+                await lte.reconcile(self.path, config, 11, now=self.now)
+            self.assertEqual(self.fetch("SELECT applied_quota FROM lte_usage"), [(0,)])
+            fail = False
+            await lte.reconcile(self.path, config, 11, now=self.now + 1)
+            self.assertEqual(write.await_count, 3)
+
+            self.purchase("purchase", "subscription")
+            await lte.reconcile(self.path, config, 11, now=self.now + 2)
+            self.purchase("upgrade", "upgrade")
+            await lte.reconcile(self.path, config, 11, now=self.now + 3)
+            self.assertEqual(write.await_count, 5)
+        self.assertEqual(self.fetch("SELECT applied_quota,used_bytes FROM lte_usage"),
+                         [(2_000_000_000, 20_000_000)])
+        self.assertEqual(self.fetch("SELECT COUNT(*) FROM lte_allocations"), [(2,)])
+
     async def test_trial_to_paid_after_unconfirmed_trial_write(self):
         sample = lte.sample_and_plan
         await lte.reserve_quota(self.path, self.config, 11, "trial", "uuid1", now=self.now)
@@ -186,6 +222,10 @@ class LTEAccounting(unittest.IsolatedAsyncioTestCase):
         report = await lte.admin_report(self.path, now=self.now, config=self.config)
         for value in ("50,000,000", "100,000,000", "99,000,000,000", "1,000,000,000"):
             self.assertIn(value, report)
+        self.assertIn("пробные 1/1, платные 0/0", report)
+        self.purchase("sale", "subscription")
+        self.assertIn("пробные 0/0, платные 0/1",
+                      await lte.admin_report(self.path, now=self.now, config=self.config))
         self.assertIn("данные устарели", await lte.admin_report(self.path, now=self.now + 86401, config=self.config))
         with patch.dict("os.environ", {"LTE_PROVIDER_AVAILABLE_BYTES": ""}):
             self.assertIn("неизвестны", await lte.admin_report(self.path, now=self.now, config=None))
