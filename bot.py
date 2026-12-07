@@ -92,6 +92,12 @@ class PaymentCallbackLimit(BaseMiddleware):
 dp.callback_query.outer_middleware(PaymentCallbackLimit())
 
 
+@dp.errors()
+async def log_update_error(event):
+    logger.error("Ошибка обработки обновления Telegram: %s", type(event.exception).__name__)
+    return True
+
+
 @dp.message(Command("lte"), F.chat.type == "private")
 async def show_lte_admin_report(message: Message):
     admin = os.getenv("LTE_ADMIN_CHAT_ID", "").strip()
@@ -420,8 +426,8 @@ async def choose_tariff(callback: CallbackQuery):
         return
     try:
         subscription = await get_subscription(callback.from_user.id)
-    except Exception:
-        logger.exception("Не удалось проверить существующую подписку")
+    except Exception as exc:
+        logger.warning("Не удалось проверить существующую подписку: %s", type(exc).__name__)
         await callback.answer("Не удалось проверить подписку. Попробуй позже.", show_alert=True)
         return
     plan = TARIFFS[callback.data]
@@ -479,8 +485,8 @@ async def activate_trial(message: Message):
         await finish_trial_claim(user_id)
         
         await message.answer(f"✅ Пробный период активирован на 3 дня!\n\n🔑 Ссылка на подключение:\n{subscription_key}\n\nСохрани ссылку, она также доступна в разделе «📱 Моя подписка».", reply_markup=main_keyboard)
-    except Exception as e:
-        logger.exception("Ошибка активации триала")
+    except Exception as exc:
+        logger.warning("Ошибка активации триала: %s", type(exc).__name__)
         await message.answer("Не удалось активировать пробный период. Попробуй позже или напиши в поддержку.", reply_markup=main_keyboard)
 
 # --- ПРОВЕРКА ОПЛАТЫ ---
@@ -496,8 +502,8 @@ async def check_payment_callback(callback: CallbackQuery, bot: Bot):
         logger.warning("Проверка или выдача платежа не прошла: %s", type(exc).__name__)
         await callback.answer("Не удалось завершить проверку. Попробуй позже.", show_alert=True)
         return
-    except Exception:
-        logger.exception("Ошибка обработки платежа")
+    except Exception as exc:
+        logger.warning("Ошибка обработки платежа: %s", type(exc).__name__)
         await callback.answer("Возникла ошибка. Попробуй позже или напиши в поддержку.", show_alert=True)
         return
     
@@ -527,8 +533,8 @@ async def back_to_menu(callback: CallbackQuery):
 async def my_subscription(message: Message):
     try:
         subscription = await get_subscription(message.from_user.id)
-    except Exception:
-        logger.exception("Не удалось прочитать подписку")
+    except Exception as exc:
+        logger.warning("Не удалось прочитать подписку: %s", type(exc).__name__)
         await message.answer("Не удалось проверить подписку. Попробуй немного позже.", reply_markup=main_keyboard)
         return
 
@@ -572,8 +578,8 @@ async def my_subscription(message: Message):
                             )])
                 if buttons:
                     upgrade_kb = InlineKeyboardMarkup(inline_keyboard=buttons)
-        except Exception:
-            logger.exception("Ошибка расчёта апгрейда")
+        except Exception as exc:
+            logger.warning("Ошибка расчёта апгрейда: %s", type(exc).__name__)
 
     actions = upgrade_kb.inline_keyboard if upgrade_kb else []
     actions.append([InlineKeyboardButton(text="Выбрать тариф", callback_data="plans")])
@@ -683,10 +689,10 @@ async def payment_monitor(bot: Bot):
                         await notify_issued(bot, int(payment["user_id"]), result)
                 except (PlategaAPIError, H1APIError) as exc:
                     logger.warning("Платёж пока не обработан: %s", type(exc).__name__)
-                except Exception:
-                    logger.exception("Ошибка фоновой обработки платежа")
-        except Exception:
-            logger.exception("Ошибка списка ожидающих платежей")
+                except Exception as exc:
+                    logger.warning("Ошибка фоновой обработки платежа: %s", type(exc).__name__)
+        except Exception as exc:
+            logger.warning("Ошибка списка ожидающих платежей: %s", type(exc).__name__)
         await asyncio.sleep(PAYMENT_CHECK_INTERVAL)
 
 

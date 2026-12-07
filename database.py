@@ -36,7 +36,6 @@ async def init_db():
 
         await db.execute("PRAGMA journal_mode=WAL")
         await db.execute("PRAGMA busy_timeout=5000")
-        await db.executescript(LTE_SCHEMA)
 
         await db.execute("""
             CREATE TABLE IF NOT EXISTS subscriptions (
@@ -160,6 +159,7 @@ async def init_db():
         """)
         await db.executescript(REFUND_SCHEMA)
         await db.executescript(CAMPAIGN_SCHEMA)
+        await db.executescript("BEGIN IMMEDIATE;\n" + LTE_SCHEMA + "\nCOMMIT;")
         await db.commit()
 
 
