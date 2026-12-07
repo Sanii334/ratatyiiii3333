@@ -1,13 +1,14 @@
-"""Persistent LTE quota accounting. H1 writes are restricted to explicitly selected test accounts."""
+"""Persistent quota accounting and confirmation from the serving LTE panel."""
 import logging
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from time import time
+from urllib.parse import urlsplit
 
 import aiosqlite
 
-from h1_client import H1APIError, get_client, get_client_replica, set_lte_limit
+from h1_client import H1APIError, H1_PANEL_API_URL, get_client, get_client_replica, get_lte_node_client, set_lte_limit
 
 logger = logging.getLogger(__name__)
 PACKAGE_BYTES = 100_000_000_000
@@ -66,10 +67,12 @@ class Config:
     low: int = 5_000_000_000
     balance_max_age: int = 86400
     interval: int = 60
+    replica: tuple[str, str] | None = field(default=None, repr=False)
+    overshoot: int = 0
 
     def __post_init__(self):
         if (
-            not self.node or not self.users or len(set(self.users)) != len(self.users)
+            not self.node or (not self.users and not self.replica) or len(set(self.users)) != len(self.users)
             or any(user <= 0 or user == self.admin for user in self.users)
             or not 0 <= self.available <= PACKAGE_BYTES
             or min(self.balance_checked_at, self.buffer, self.admin, self.h1_unit,
@@ -77,20 +80,35 @@ class Config:
             or self.interval < 15 or not (self.trial < self.paid <= self.paid_pool)
             or self.trial > self.trial_pool or self.reserve < 0
             or self.paid_pool + self.trial_pool + self.reserve > PACKAGE_BYTES
+            or self.overshoot < 0
         ):
             raise ValueError("Некорректная конфигурация LTE")
+        if self.replica:
+            url, token = self.replica
+            address = urlsplit(url)
+            if (self.overshoot <= 0 or not token or address.scheme != "https" or not address.hostname
+                    or address.hostname == urlsplit(H1_PANEL_API_URL).hostname
+                    or address.username or address.query or address.fragment):
+                raise ValueError("Нужны отдельная панель Польши и подтверждённая граница задержки отсечки")
+
+    def includes(self, user_id):
+        return user_id > 0 and (bool(self.replica) or user_id in self.users)
 
     @classmethod
     def from_env(cls):
-        if os.getenv("LTE_MODE") != "staging":
+        mode = os.getenv("LTE_MODE")
+        if mode not in ("staging", "production"):
             return None
-        if os.getenv("LTE_STAGING_VERIFIED") != "1":
+        production = mode == "production"
+        if not production and os.getenv("LTE_STAGING_VERIFIED") != "1":
             raise ValueError("Стенд LTE не подтверждён")
+        if production and os.getenv("LTE_PRODUCTION_VERIFIED") != "1":
+            raise ValueError("Бюджет и отсечка production LTE не подтверждены")
         if os.getenv("LTE_PROVIDER_BALANCE_KIND", "exact") != "exact":
             raise ValueError("Для начислений на стенде нужен точный остаток")
         return cls(
             node=os.environ["LTE_H1_NODE_ID"],
-            users=tuple(int(value) for value in os.environ["LTE_TEST_USER_IDS"].split(",")),
+            users=() if production else tuple(int(value) for value in os.environ["LTE_TEST_USER_IDS"].split(",")),
             available=int(os.environ["LTE_PROVIDER_AVAILABLE_BYTES"]),
             balance_checked_at=int(os.environ["LTE_BALANCE_CHECKED_AT"]),
             buffer=int(os.environ["LTE_SAFETY_BUFFER_BYTES"]),
@@ -104,6 +122,8 @@ class Config:
             low=int(os.getenv("LTE_LOW_BALANCE_BYTES", "5000000000")),
             interval=int(os.getenv("LTE_POLL_SECONDS", "60")),
             balance_max_age=int(os.getenv("LTE_BALANCE_MAX_AGE_SECONDS", "86400")),
+            replica=(os.environ["LTE_REPLICA_API_URL"], os.environ["LTE_REPLICA_API_TOKEN"]) if production else None,
+            overshoot=int(os.environ["LTE_MAX_OVERSHOOT_BYTES_PER_PROFILE"]) if production else 0,
         )
 
 
@@ -114,13 +134,17 @@ async def one(db, sql, args=()):
 
 async def reserve_quota(path, config, user_id, tier, profile_uuid, *, now):
     """Commit a lifetime reservation before attempting to change H1."""
-    if user_id not in config.users or tier not in ("trial", "paid") or not profile_uuid:
-        raise ValueError("Не выбран тестовый профиль LTE")
+    if not config.includes(user_id) or tier not in ("trial", "paid") or not profile_uuid:
+        raise ValueError("Профиль LTE не допускает начисление")
     async with aiosqlite.connect(path) as db:
         await db.execute("BEGIN IMMEDIATE")
         row = await one(db, "SELECT profile_uuid FROM lte_usage WHERE user_id = ?", (user_id,))
         suspended, = await one(db, "SELECT admission_suspended FROM lte_control")
         if suspended or (row and row[0] != profile_uuid):
+            return
+        if config.replica and await one(db, """
+            SELECT vpn_client_id, tier FROM lte_eligible_subscriptions WHERE user_id = ?
+        """, (user_id,)) != (profile_uuid, tier):
             return
         trial, paid = await one(db, """
             SELECT COALESCE(SUM(CASE WHEN tier = 'trial' THEN bytes END), 0),
@@ -136,7 +160,9 @@ async def reserve_quota(path, config, user_id, tier, profile_uuid, *, now):
             SELECT 1 FROM lte_allocations WHERE user_id = ? AND (tier = ? OR tier = 'paid')
         """, (user_id, tier)):
             return
+        profiles, = await one(db, "SELECT COUNT(*) FROM lte_usage")
         headroom = config.available - config.buffer - config.reserve - trial - paid
+        headroom -= (profiles + (row is None)) * config.overshoot
         if headroom - amount <= config.low:
             await db.execute("""
                 INSERT OR IGNORE INTO lte_notices(user_id, event) VALUES (?, 'low')
@@ -174,7 +200,7 @@ def panel_sample(primary, local, profile_uuid):
     return used, limit, blocked
 
 
-async def sample_and_plan(path, user_id, profile_uuid, raw, limit, blocked, *, now, admin):
+async def sample_and_plan(path, user_id, profile_uuid, raw, limit, blocked, *, now, admin, overshoot=0):
     async with aiosqlite.connect(path) as db:
         await db.execute("BEGIN IMMEDIATE")
         state = await one(db, """
@@ -186,7 +212,8 @@ async def sample_and_plan(path, user_id, profile_uuid, raw, limit, blocked, *, n
         previous, used, expected, applied, _ = state
         quota, = await one(db, "SELECT SUM(bytes) FROM lte_allocations WHERE user_id = ?", (user_id,))
         used += raw - previous if raw >= previous else raw
-        if raw < previous or limit not in (expected, applied) or raw > limit or (limit == 0 and blocked):
+        exceeded = raw > limit + overshoot if limit else raw > 0 and (not overshoot or raw >= quota)
+        if raw < previous or limit not in (expected, applied) or exceeded or (limit == 0 and blocked):
             # Traffic before admission, reset or drift invalidates the safety model.
             await db.execute("""
                 UPDATE lte_usage SET native_bytes = ?, used_bytes = ?, sampled_at = ?, suspended = 1
@@ -220,6 +247,8 @@ async def reconcile(path, config, user_id, *, now):
         return
     profile_uuid, tier = profile
     name = f"tg_{user_id}"
+    if config.replica:
+        return await reconcile_production(path, config, user_id, tier, profile_uuid, name, now=now)
 
     async def read_panel():
         return panel_sample(await get_client(name), await get_client_replica(name, config.node, strict=True), profile_uuid)
@@ -239,6 +268,66 @@ async def reconcile(path, config, user_id, *, now):
         if limit != target:
             raise H1APIError("Изменение LTE пока не подтверждено")
         await sample_and_plan(path, user_id, profile_uuid, raw, limit, blocked, now=now, admin=config.admin)
+
+
+async def reconcile_production(path, config, user_id, tier, profile_uuid, name, *, now):
+    primary = await get_client(name)
+    replica = await get_lte_node_client(name, config.replica)
+    if not primary or not replica or any(
+        node.get("uuid") != profile_uuid or node.get("banned") or node.get("disabled") or node.get("frozen")
+        for node in (primary, replica)
+    ):
+        raise H1APIError("Панели не подтвердили один и тот же активный профиль")
+    aggregate = primary.get("bs_used_bytes")
+    raw = replica.get("bs_used_local_bytes")
+    main_limit = primary.get("bs_limit_bytes")
+    local_limit = replica.get("bs_limit_bytes")
+    blocked = replica.get("bs_blocked")
+    if (any(type(value) is not int or value < 0 for value in (aggregate, raw, main_limit, local_limit))
+            or type(blocked) is not bool or aggregate > raw):
+        raise H1APIError("Польская панель не подтвердила изолированный счётчик LTE")
+    async with aiosqlite.connect(path) as db:
+        state = await one(db, """
+            SELECT expected_limit, applied_quota FROM lte_usage WHERE user_id = ? AND profile_uuid = ?
+        """, (user_id, profile_uuid))
+    # Accept an interrupted two-panel write only when both limits belong to the durable operation.
+    if (not state and (main_limit or local_limit or blocked)) or (
+        state and (main_limit not in state or local_limit not in state)
+    ):
+        raise H1APIError("Найден неучтённый лимит LTE, требуется сверка")
+    if not state and raw >= (config.trial if tier == "trial" else config.paid):
+        raise H1APIError("Расход существующего профиля уже достиг целевой квоты")
+    await reserve_quota(path, config, user_id, tier, profile_uuid, now=now)
+    if state and main_limit < local_limit:
+        # The serving node has the pending cap already. Keep confirmation pending until the main panel agrees.
+        target = local_limit
+    else:
+        target = await sample_and_plan(path, user_id, profile_uuid, raw, local_limit, blocked, now=now,
+                                       admin=config.admin, overshoot=config.overshoot)
+    if not target:
+        return
+    async with aiosqlite.connect(path) as db:
+        booked, count = await one(db, "SELECT COALESCE(SUM(bytes), 0), (SELECT COUNT(*) FROM lte_usage) FROM lte_allocations")
+        frozen, = await one(db, "SELECT admission_suspended FROM lte_control")
+        active = await one(db, """
+            SELECT vpn_client_id, tier FROM lte_eligible_subscriptions WHERE user_id = ?
+        """, (user_id,))
+    if (frozen or active != (profile_uuid, tier) or not 0 <= now - config.balance_checked_at <= config.balance_max_age
+            or booked + config.reserve + config.buffer + count * config.overshoot > config.available):
+        return
+    if main_limit != target:
+        await set_lte_limit(name, target, config.h1_unit)
+    if local_limit != target:
+        await set_lte_limit(name, target, config.h1_unit, panel=config.replica)
+    confirmed_primary = await get_client(name) or {}
+    if confirmed_primary.get("uuid") != profile_uuid or confirmed_primary.get("bs_limit_bytes") != target:
+        raise H1APIError("Основная панель пока не подтвердила новый лимит LTE")
+    confirmed = await get_lte_node_client(name, config.replica)
+    if (confirmed.get("uuid") != profile_uuid or confirmed.get("bs_limit_bytes") != target
+            or type(confirmed.get("bs_used_local_bytes")) is not int or type(confirmed.get("bs_blocked")) is not bool):
+        raise H1APIError("Польская панель пока не подтвердила новый лимит LTE")
+    await sample_and_plan(path, user_id, profile_uuid, confirmed["bs_used_local_bytes"], target, confirmed["bs_blocked"],
+                          now=now, admin=config.admin, overshoot=config.overshoot)
 
 
 async def subscription_lines(path, config, user_id, *, now):
@@ -285,7 +374,9 @@ async def admin_report(path, *, now, config):
             SELECT tier, COUNT(*), SUM(bytes) FROM lte_allocations GROUP BY tier
         """) as cursor:
             allocations = {tier: (count, amount) for tier, count, amount in await cursor.fetchall()}
-        used, applied = await one(db, "SELECT COALESCE(SUM(used_bytes), 0), COALESCE(SUM(applied_quota), 0) FROM lte_usage")
+        used, applied, profiles = await one(db, """
+            SELECT COALESCE(SUM(used_bytes), 0), COALESCE(SUM(applied_quota), 0), COUNT(*) FROM lte_usage
+        """)
         frozen, = await one(db, "SELECT admission_suspended FROM lte_control")
         trial_quota = config.trial if config else 100_000_000
         paid_quota = config.paid if config else 2_000_000_000
@@ -333,9 +424,10 @@ async def admin_report(path, *, now, config):
                 f"Израсходовано из пакета: {PACKAGE_BYTES - balance:,} байт ({timestamp}{freshness})",
             ])
         if config:
-            headroom = 0 if frozen or freshness else max(0, balance - config.reserve - config.buffer - reserved)
+            cutoff_buffer = config.buffer + profiles * config.overshoot
+            headroom = 0 if frozen or freshness else max(0, balance - config.reserve - cutoff_buffer - reserved)
             report.extend([
-                f"Резерв: {config.reserve:,} байт. Буфер: {config.buffer:,} байт",
+                f"Резерв: {config.reserve:,} байт. Буфер: {cutoff_buffer:,} байт",
                 f"Свободно для новых квот до проверки отдельных пулов: {headroom:,} байт",
             ])
     if frozen:
@@ -349,14 +441,21 @@ async def monitor_once(path, config, bot):
     from aiogram.exceptions import TelegramForbiddenError
 
     now = int(time())
-    for user_id in config.users:
+    users = config.users
+    if config.replica:
+        async with aiosqlite.connect(path) as db:
+            async with db.execute("SELECT user_id FROM lte_eligible_subscriptions WHERE tier IS NOT NULL ORDER BY user_id") as cursor:
+                users = [row[0] for row in await cursor.fetchall()]
+    for user_id in users:
         try:
             await reconcile(path, config, user_id, now=now)
         except (H1APIError, aiosqlite.Error) as exc:
             logger.warning("Не удалось сверить LTE: %s", type(exc).__name__)
     async with aiosqlite.connect(path) as db:
-        reserved, = await one(db, "SELECT COALESCE(SUM(bytes), 0) FROM lte_allocations")
-        if config.available - config.buffer - config.reserve - reserved <= config.low:
+        reserved, profiles = await one(db, """
+            SELECT COALESCE(SUM(bytes), 0), (SELECT COUNT(*) FROM lte_usage) FROM lte_allocations
+        """)
+        if config.available - config.buffer - config.reserve - reserved - profiles * config.overshoot <= config.low:
             await db.execute("INSERT OR IGNORE INTO lte_notices(user_id, event) VALUES (?, 'low')", (config.admin,))
             await db.commit()
         async with db.execute("SELECT user_id, event FROM lte_notices WHERE sent_at IS NULL ORDER BY rowid") as cursor:

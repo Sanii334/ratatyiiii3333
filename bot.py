@@ -512,7 +512,7 @@ async def my_subscription(message: Message):
         f"Устройства: {subscription.get('devices') or 'не указано'}",
         f"Действует до: {expiry_iso(expiry_seconds(subscription))[:10]}"
     ]
-    if is_current and LTE_CONFIG and message.from_user.id in LTE_CONFIG.users:
+    if is_current and LTE_CONFIG and LTE_CONFIG.includes(message.from_user.id):
         try:
             details.extend(await lte_subscription_lines(DB_NAME, LTE_CONFIG, message.from_user.id, now=int(time())))
         except Exception as exc:
