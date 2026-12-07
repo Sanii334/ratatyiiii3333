@@ -8,6 +8,7 @@ H1_PANEL_API_URL = os.getenv("H1_PANEL_API_URL", "").rstrip("/")
 H1_PANEL_API_TOKEN = os.getenv("H1_PANEL_API_TOKEN", "")
 H1_INBOUND_ID = os.getenv("H1_INBOUND_ID", "").strip()
 H1_API_TIMEOUT_SECONDS = float(os.getenv("H1_API_TIMEOUT_SECONDS", "15"))
+ORDINARY_CHANNELS = ("main", "reality")
 
 class H1APIError(RuntimeError):
     pass
@@ -129,6 +130,36 @@ async def remove_client_replica(name: str, node_id: str | None = None):
         if not exc.client_missing:
             raise
 
+
+async def unfunded_lte_node() -> str:
+    data = await _request("GET", "/fed/lagg")
+    nodes = data.get("nodes")
+    if not isinstance(nodes, list):
+        raise H1APIError("H1 не подтвердил список реплик")
+    configured = os.getenv("LTE_H1_NODE_ID", "").strip()
+    matches = [
+        str(node["id"]) for node in nodes if isinstance(node, dict) and node.get("id") and (
+            str(node["id"]) == configured if configured
+            else "обход бс" in str(node.get("name", "")).casefold()
+        )
+    ]
+    if len(matches) != 1:
+        raise H1APIError("Нужна одна подтверждённая реплика LTE")
+    return matches[0]
+
+
+async def block_unfunded_lte(name: str, profile_uuid: str, node_id: str | None = None):
+    node = node_id or await unfunded_lte_node()
+    client = await get_client_replica(name, node, strict=True)
+    if not client or client.get("uuid") != profile_uuid:
+        raise H1APIError("Польская реплика не подтвердила принадлежность профиля")
+    await _request("PATCH", client_endpoint(name, node),
+                   json_body={"channels": list(ORDINARY_CHANNELS), "inbound_ids": []})
+    client = await get_client_replica(name, node, strict=True)
+    if (not client or client.get("uuid") != profile_uuid or client.get("inbound_ids")
+            or not isinstance(client.get("channels"), list) or "bs" in client["channels"]):
+        raise H1APIError("Польская реплика не подтвердила отключение LTE")
+
 async def get_provisioning_inbound_ids() -> list[str]:
     inbounds = await get_inbounds()
     available = []
@@ -150,6 +181,9 @@ async def create_vpn_client(
     days: int,
     device_limit: int,
     traffic_limit_gb: float = 0,
+    *,
+    lte_limit_bytes: int = 0,
+    lte_bytes_per_gb: int = 0,
 ) -> dict[str, Any]:
     if user_id <= 0:
         raise ValueError("user_id должен быть положительным")
@@ -159,24 +193,35 @@ async def create_vpn_client(
         raise ValueError("device_limit должен быть 3, 5, 7 или 10")
     if traffic_limit_gb < 0:
         raise ValueError("traffic_limit_gb не может быть отрицательным")
+    if lte_limit_bytes < 0 or (lte_limit_bytes and lte_bytes_per_gb <= 0):
+        raise ValueError("LTE требует подтверждённый положительный лимит")
 
     name = f"tg_{user_id}"
     existing = await get_client(name)
     if existing is not None:
         raise H1APIError("Клиент уже существует в H1; требуется сверка перед повторной выдачей")
 
+    inbound_ids = await get_provisioning_inbound_ids()
+    node = None if lte_limit_bytes else await unfunded_lte_node()
     payload = {
         "name": name,
         "days": days,
         "device_limit": device_limit,
         "traffic_limit_gb": traffic_limit_gb,
         "manual": True,
-        "inbound_ids": await get_provisioning_inbound_ids(),
+        "channels": [*ORDINARY_CHANNELS, "bs"] if lte_limit_bytes else list(ORDINARY_CHANNELS),
+        "inbound_ids": inbound_ids,
     }
+    if lte_limit_bytes:
+        payload["bs_limit_gb"] = float(Decimal(lte_limit_bytes) / Decimal(lte_bytes_per_gb))
     data = await _request("POST", "/create", json_body=payload)
     client = data.get("client")
     if not isinstance(client, dict):
         raise H1APIError("H1 не вернул объект созданного клиента")
+    if node is not None:
+        if not client.get("uuid"):
+            raise H1APIError("H1 не подтвердил UUID нового профиля")
+        await block_unfunded_lte(name, client["uuid"], node)
     return client
 
 async def update_client_device_limit(name: str, device_limit: int) -> dict[str, Any]:

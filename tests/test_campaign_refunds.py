@@ -119,7 +119,8 @@ class CampaignAndRefunds(unittest.IsolatedAsyncioTestCase):
                 await trial_campaign.issue_replacement(self.path, self.config, 11, subscription, now=self.now)
             self.assertTrue(await trial_campaign.issue_replacement(self.path, self.config, 11, subscription, now=self.now + 1))
             self.assertFalse(await trial_campaign.issue_replacement(self.path, self.config, 11, subscription, now=self.now + 2))
-            create.assert_awaited_once_with(11, 3, 3)
+            create.assert_awaited_once_with(11, 3, 3, lte_limit_bytes=self.config.trial,
+                                            lte_bytes_per_gb=self.config.h1_unit)
         self.assertEqual(await trial_campaign.stats(self.path), (1, 1, 0))
         self.add_paid()
         with closing(sqlite3.connect(self.path)) as db, db:

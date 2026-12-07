@@ -4,7 +4,7 @@ import os
 import math
 import re
 from collections import OrderedDict
-from tariffs import SUBSCRIPTION_DAYS, TARIFFS, upgrade_price
+from tariffs import SUBSCRIPTION_DAYS, TARIFFS, matches_upgrade_order, upgrade_price
 from decimal import Decimal, InvalidOperation
 from datetime import datetime, timezone
 from pathlib import Path
@@ -118,10 +118,13 @@ async def show_trial_stats(message: Message):
     if message.from_user is None or str(message.from_user.id) != admin or str(message.chat.id) != admin:
         return
     participants, activations, buyers = await trial_campaign.stats(DB_NAME)
+    audience, opted_out, sent, blocked, unconfirmed = await trial_campaign.mail_stats(DB_NAME)
     conversion = f"{buyers / activations:.1%}" if activations else "—"
     await message.answer(
         f"Участников: {participants}\nАктиваций: {activations}\n"
-        f"Купили после активации: {buyers}\nКонверсия среди активировавших: {conversion}"
+        f"Купили после активации: {buyers}\nКонверсия среди активировавших: {conversion}\n\n"
+        f"Аудитория рассылки: {audience}\nДоставлено в Telegram: {sent}\n"
+        f"Заблокировали бота: {blocked}\nОтписались: {opted_out}\nБез подтверждения: {unconfirmed}"
     )
 
 
@@ -275,7 +278,7 @@ async def process_upgrade_after_verified_payment(*, payment_id: str, user_id: in
         target = get_tariff_by_name(new_tariff)
         if not target or target["devices"] != target_devices:
             raise H1APIError("В заказе указан несуществующий тариф")
-        if current["devices"] >= target_devices or upgrade_price(current, target) != amount:
+        if not matches_upgrade_order(current, target, amount):
             raise H1APIError("Заказ апгрейда устарел и требует сверки")
 
         client_name = f"tg_{user_id}"
@@ -381,8 +384,7 @@ async def start(message: Message, command: CommandObject | None = None):
         if inviter_id:
             await register_referral(message.from_user.id, inviter_id)
     await message.answer("☁️ Воздух VPN\n\nВыбери тариф, попробуй VPN на 3 дня или открой свою подписку.", reply_markup=main_keyboard)
-    if (TRIAL_CAMPAIGN_ENABLED and LTE_CONFIG and LTE_CONFIG.replica
-            and await trial_campaign.is_available(DB_NAME, message.from_user.id)):
+    if TRIAL_CAMPAIGN_ENABLED and await trial_campaign.is_available(DB_NAME, message.from_user.id):
         await message.answer("Для тебя доступен повторный пробный период.", reply_markup=campaign_keyboard())
 
 
@@ -392,9 +394,21 @@ def campaign_keyboard():
     ]])
 
 
-@dp.callback_query(F.data == trial_campaign.CALLBACK)
+@dp.message(Command("stop_ads"), F.chat.type == "private")
+async def stop_ads(message: Message):
+    await trial_campaign.opt_out(DB_NAME, message.from_user.id)
+    await message.answer("Вы отписались от рекламных сообщений. Уведомления о подписке останутся.")
+
+
+@dp.callback_query(F.data == "campaign:stop_ads", F.message.chat.type == "private")
+async def stop_ads_from_campaign(callback: CallbackQuery):
+    await trial_campaign.opt_out(DB_NAME, callback.from_user.id)
+    await callback.answer("Вы отписались от рекламных сообщений.", show_alert=True)
+
+
+@dp.callback_query(F.data == trial_campaign.CALLBACK, F.message.chat.type == "private")
 async def renew_trial(callback: CallbackQuery):
-    if not TRIAL_CAMPAIGN_ENABLED or not LTE_CONFIG or not LTE_CONFIG.replica:
+    if not TRIAL_CAMPAIGN_ENABLED:
         await callback.answer("Повторный пробный период пока недоступен.", show_alert=True)
         return
     await callback.answer()
@@ -402,10 +416,17 @@ async def renew_trial(callback: CallbackQuery):
     async with subscription_locks[user_id % len(subscription_locks)]:
         try:
             sub = await get_subscription(user_id)
+            if not sub or not sub.get("vpn_client_id"):
+                await activate_trial(callback.message, user=callback.from_user)
+                return
+            campaign_lte = LTE_CONFIG if LTE_CONFIG and LTE_CONFIG.replica else None
             if not await cleanup_incomplete(Path(DB_NAME), user_id) and await trial_campaign.issue_replacement(
-                DB_NAME, LTE_CONFIG, user_id, sub, now=int(time())
+                DB_NAME, campaign_lte, user_id, sub, now=int(time())
             ):
-                await callback.message.answer("Повторный пробный период активирован. Ссылка доступна в разделе «Моя подписка».")
+                message = "Повторный пробный период активирован. Ссылка доступна в разделе «Моя подписка»."
+                if not campaign_lte:
+                    message += "\nLTE временно недоступен. Пять обычных локаций работают без лимита трафика."
+                await callback.message.answer(message)
                 return
         except Exception as exc:
             logger.warning("Не удалось активировать повторный триал: %s", type(exc).__name__)
@@ -463,14 +484,18 @@ async def choose_tariff(callback: CallbackQuery):
     await callback.answer()
 
 # --- ТРИАЛ ---
-@dp.message(F.text == "🎁 Пробный период")
+@dp.message(F.text == "🎁 Пробный период", F.chat.type == "private")
 async def trial_period(message: Message):
     async with subscription_locks[message.from_user.id % len(subscription_locks)]:
+        if TRIAL_CAMPAIGN_ENABLED and await trial_campaign.is_available(DB_NAME, message.from_user.id):
+            await message.answer("Можно активировать повторный пробный период.", reply_markup=campaign_keyboard())
+            return
         await activate_trial(message)
 
 
-async def activate_trial(message: Message):
-    user_id = message.from_user.id
+async def activate_trial(message: Message, *, user=None):
+    user = user or message.from_user
+    user_id = user.id
     try:
         sub = await get_subscription(user_id)
         if sub and sub.get("vpn_client_id"):
@@ -496,10 +521,10 @@ async def activate_trial(message: Message):
         if not isinstance(subscription_key, str) or not subscription_key.startswith("https://"):
             raise H1APIError("H1 не вернул корректную HTTPS-ссылку подписки")
             
-        await save_subscription(user_id=user_id, username=message.from_user.username, tariff=TRIAL_TARIFF, devices=3, days=3, vpn_client_id=str(client_id), vpn_key=subscription_key, created_by_bot=bool(client.get("uuid")))
+        await save_subscription(user_id=user_id, username=user.username, tariff=TRIAL_TARIFF, devices=3, days=3, vpn_client_id=str(client_id), vpn_key=subscription_key, created_by_bot=bool(client.get("uuid")))
         await finish_trial_claim(user_id)
         
-        await message.answer(f"✅ Пробный период активирован на 3 дня!\n\n🔑 Ссылка на подключение:\n{subscription_key}\n\nСохрани ссылку, она также доступна в разделе «📱 Моя подписка».", reply_markup=main_keyboard)
+        await message.answer(f"✅ Пробный период активирован на 3 дня!\nLTE временно недоступен.\n\n🔑 Ссылка на подключение:\n{subscription_key}\n\nСохрани ссылку, она также доступна в разделе «📱 Моя подписка».", reply_markup=main_keyboard)
     except Exception as exc:
         logger.warning("Ошибка активации триала: %s", type(exc).__name__)
         await message.answer("Не удалось активировать пробный период. Попробуй позже или напиши в поддержку.", reply_markup=main_keyboard)
@@ -738,11 +763,20 @@ async def refund_monitor(bot, admin):
 
 
 async def campaign_mail(bot):
+    keyboard = InlineKeyboardMarkup(inline_keyboard=[
+        *campaign_keyboard().inline_keyboard,
+        [InlineKeyboardButton(text="Отписаться от рассылки", callback_data="campaign:stop_ads")],
+    ])
     while user_id := await trial_campaign.claim_mail(DB_NAME, now=int(time())):
         try:
-            await bot.send_message(user_id, trial_campaign.NOTICE, reply_markup=campaign_keyboard(), parse_mode="HTML")
+            await bot.send_message(user_id, trial_campaign.NOTICE, reply_markup=keyboard)
+        except TelegramForbiddenError:
+            await trial_campaign.record_mail_outcome(DB_NAME, user_id, "blocked")
         except Exception as exc:
             logger.warning("Сообщение кампании не подтверждено Telegram: %s", type(exc).__name__)
+            await trial_campaign.record_mail_outcome(DB_NAME, user_id, "unconfirmed")
+        else:
+            await trial_campaign.record_mail_outcome(DB_NAME, user_id, "sent")
         await asyncio.sleep(0.1)
 
 
@@ -848,8 +882,7 @@ async def main():
     refund_admin = os.getenv("LTE_ADMIN_CHAT_ID", "").strip()
     if os.getenv("PLATEGA_REFUND_MONITOR") == "1" and refund_admin.isdecimal() and int(refund_admin) > 0 and platega_is_configured():
         monitors.append(asyncio.create_task(refund_monitor(bot, int(refund_admin))))
-    if (TRIAL_CAMPAIGN_ENABLED and LTE_CONFIG and LTE_CONFIG.replica
-            and os.getenv("TRIAL_CAMPAIGN_MAIL_APPROVED") == "1"):
+    if TRIAL_CAMPAIGN_ENABLED and os.getenv("TRIAL_CAMPAIGN_MAIL_APPROVED") == "1":
         monitors.append(asyncio.create_task(campaign_mail(bot)))
     if LTE_CONFIG:
         monitors.append(asyncio.create_task(lte_monitor(bot, LTE_CONFIG)))
