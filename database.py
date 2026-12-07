@@ -4,6 +4,7 @@ import secrets
 import aiosqlite
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from lte import SCHEMA as LTE_SCHEMA
 
 CONFIGURED_DB_PATH = os.getenv("VOZDUH_DB_PATH", "").strip()
 DB_NAME = CONFIGURED_DB_PATH or os.path.join(
@@ -33,6 +34,7 @@ async def init_db():
 
         await db.execute("PRAGMA journal_mode=WAL")
         await db.execute("PRAGMA busy_timeout=5000")
+        await db.executescript(LTE_SCHEMA)
 
         await db.execute("""
             CREATE TABLE IF NOT EXISTS subscriptions (

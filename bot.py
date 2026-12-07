@@ -8,12 +8,12 @@ from tariffs import SUBSCRIPTION_DAYS, TARIFFS, upgrade_price
 from decimal import Decimal, InvalidOperation
 from datetime import datetime, timezone
 from pathlib import Path
-from time import monotonic
+from time import monotonic, time
 from urllib.parse import urlencode
 
 from aiogram import BaseMiddleware, Bot, Dispatcher, F
 from aiogram.exceptions import TelegramForbiddenError
-from aiogram.filters import CommandStart
+from aiogram.filters import Command, CommandStart
 from aiogram.filters.command import CommandObject
 from aiogram.types import Message, CallbackQuery, ReplyKeyboardMarkup, KeyboardButton, InlineKeyboardMarkup, InlineKeyboardButton
 
@@ -33,6 +33,12 @@ from ops.sqlite_backup import backup_daily
 from ops.cleanup_audit import classify
 from ops.health import serve_health
 from ops.profile_cleanup import cleanup_expired_profiles, cleanup_incomplete
+from lte import (
+    Config as LTEConfig,
+    admin_report as lte_admin_report,
+    monitor_once as check_lte,
+    subscription_lines as lte_subscription_lines,
+)
 
 BOT_TOKEN = os.getenv("BOT_TOKEN")
 
@@ -48,6 +54,11 @@ dp = Dispatcher()
 subscription_locks = [asyncio.Lock() for _ in range(64)]
 TRIAL_TARIFF = "Пробный (3 дня)"
 POLAND_AVAILABLE = os.getenv("VPN_POLAND_AVAILABLE", "") == "1"
+try:
+    LTE_CONFIG = LTEConfig.from_env()
+except (KeyError, ValueError) as exc:
+    logger.error("Фоновая сверка LTE отключена: %s", type(exc).__name__)
+    LTE_CONFIG = None
 
 
 class PaymentCallbackLimit(BaseMiddleware):
@@ -76,6 +87,19 @@ class PaymentCallbackLimit(BaseMiddleware):
 
 
 dp.callback_query.outer_middleware(PaymentCallbackLimit())
+
+
+@dp.message(Command("lte"), F.chat.type == "private")
+async def show_lte_admin_report(message: Message):
+    admin = os.getenv("LTE_ADMIN_CHAT_ID", "").strip()
+    if message.from_user is None or str(message.from_user.id) != admin or str(message.chat.id) != admin:
+        return
+    try:
+        report = await lte_admin_report(DB_NAME, now=int(time()), config=LTE_CONFIG)
+    except Exception as exc:
+        logger.warning("Не удалось прочитать сводку LTE: %s", type(exc).__name__)
+        report = "Сводка LTE временно недоступна."
+    await message.answer(report)
 
 
 def expiry_seconds(subscription):
@@ -488,6 +512,12 @@ async def my_subscription(message: Message):
         f"Устройства: {subscription.get('devices') or 'не указано'}",
         f"Действует до: {expiry_iso(expiry_seconds(subscription))[:10]}"
     ]
+    if is_current and LTE_CONFIG and message.from_user.id in LTE_CONFIG.users:
+        try:
+            details.extend(await lte_subscription_lines(DB_NAME, LTE_CONFIG, message.from_user.id, now=int(time())))
+        except Exception as exc:
+            logger.warning("Не удалось прочитать данные LTE: %s", type(exc).__name__)
+            details.extend(["", "Данные LTE временно недоступны.", "Обычные серверы: безлимитный трафик"])
     if is_current and subscription.get("vpn_key"):
         details.extend(["", "🔑 Ссылка на подключение:", subscription["vpn_key"]])
 
@@ -692,6 +722,15 @@ async def database_backup_monitor(path: Path):
         await asyncio.sleep(3600)
 
 
+async def lte_monitor(bot: Bot, config: LTEConfig):
+    while True:
+        try:
+            await check_lte(DB_NAME, config, bot)
+        except Exception as exc:
+            logger.warning("Ошибка фоновой проверки LTE: %s", type(exc).__name__)
+        await asyncio.sleep(config.interval)
+
+
 async def database_cleanup_audit(path: Path):
     while True:
         try:
@@ -718,6 +757,8 @@ async def main():
     await check_h1_on_startup()
     bot = Bot(token=BOT_TOKEN)
     monitors = [asyncio.create_task(payment_monitor(bot)), asyncio.create_task(subscription_monitor(bot))]
+    if LTE_CONFIG:
+        monitors.append(asyncio.create_task(lte_monitor(bot, LTE_CONFIG)))
     if CONFIGURED_DB_PATH:
         monitors.append(asyncio.create_task(database_backup_monitor(Path(CONFIGURED_DB_PATH))))
         cleanup_mode = os.getenv("VPN_CLEANUP_MODE")
