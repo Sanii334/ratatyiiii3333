@@ -73,6 +73,8 @@ class Config:
             return None
         if os.getenv("LTE_STAGING_VERIFIED") != "1":
             raise ValueError("Стенд LTE не подтверждён")
+        if os.getenv("LTE_PROVIDER_BALANCE_KIND", "exact") != "exact":
+            raise ValueError("Для начислений на стенде нужен точный остаток")
         return cls(
             node=os.environ["LTE_H1_NODE_ID"],
             users=tuple(int(value) for value in os.environ["LTE_TEST_USER_IDS"].split(",")),
@@ -164,6 +166,9 @@ def panel_sample(primary, local, profile_uuid):
     if (any(type(value) is not int or value < 0 for value in (aggregate, used, limit))
             or type(blocked) is not bool or used != aggregate):
         raise H1APIError("H1 не подтвердил раздельный счётчик польского LTE")
+    local_limit = local.get("bs_limit_bytes")
+    if type(local_limit) is not int or local_limit != limit or local.get("bs_blocked") is not blocked:
+        raise H1APIError("Реплика LTE не подтвердила применение лимита и статус отсечки")
     return used, limit, blocked
 
 
@@ -301,10 +306,13 @@ async def admin_report(path, *, now, config):
     else:
         timestamp = datetime.fromtimestamp(checked, timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
         freshness = " · данные устарели" if now - checked > max_age else ""
-        report.extend([
-            f"Остаток у провайдера: {balance:,} байт ({timestamp}{freshness})",
-            f"Израсходовано из пакета: {PACKAGE_BYTES - balance:,} байт ({timestamp}{freshness})",
-        ])
+        if not config and os.getenv("LTE_PROVIDER_BALANCE_KIND") == "lower-bound":
+            report.append(f"Подтверждённая нижняя граница остатка: {balance:,} байт ({timestamp}{freshness})")
+        else:
+            report.extend([
+                f"Остаток у провайдера: {balance:,} байт ({timestamp}{freshness})",
+                f"Израсходовано из пакета: {PACKAGE_BYTES - balance:,} байт ({timestamp}{freshness})",
+            ])
         if config:
             headroom = 0 if frozen or freshness else max(0, balance - config.reserve - config.buffer - reserved)
             report.extend([

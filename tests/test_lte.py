@@ -156,6 +156,14 @@ class LTEAccounting(unittest.IsolatedAsyncioTestCase):
         headers = lte.subscription_traffic_headers(used=80, total=100, expire=self.now, directions=(20, 60))
         self.assertEqual(headers["subscription-userinfo"], f"upload=20; download=60; total=100; expire={self.now}")
 
+    def test_primary_only_limit_does_not_pass_verification(self):
+        primary = {"uuid": "uuid1", "bs_used_bytes": 0, "bs_limit_bytes": 100_000_000, "bs_blocked": False}
+        replica = {"uuid": "uuid1", "bs_used_local_bytes": 0, "bs_limit_bytes": 0, "bs_blocked": False}
+        with self.assertRaises(h1_client.H1APIError):
+            lte.panel_sample(primary, replica, "uuid1")
+        self.assertEqual(lte.panel_sample(primary, dict(replica, bs_limit_bytes=100_000_000), "uuid1"),
+                         (0, 100_000_000, False))
+
     async def test_exact_package_boundary_with_reserve_and_buffer(self):
         config = replace(self.config, available=lte.PACKAGE_BYTES)
         with self.assertRaises(ValueError):
@@ -181,6 +189,13 @@ class LTEAccounting(unittest.IsolatedAsyncioTestCase):
         self.assertIn("данные устарели", await lte.admin_report(self.path, now=self.now + 86401, config=self.config))
         with patch.dict("os.environ", {"LTE_PROVIDER_AVAILABLE_BYTES": ""}):
             self.assertIn("неизвестны", await lte.admin_report(self.path, now=self.now, config=None))
+        with patch.dict("os.environ", {
+            "LTE_PROVIDER_AVAILABLE_BYTES": "97000000000", "LTE_BALANCE_CHECKED_AT": str(self.now),
+            "LTE_PROVIDER_BALANCE_KIND": "lower-bound",
+        }):
+            lower_bound = await lte.admin_report(self.path, now=self.now, config=None)
+            self.assertIn("нижняя граница остатка: 97,000,000,000", lower_bound)
+            self.assertNotIn("Израсходовано из пакета", lower_bound)
 
     async def test_admin_report_requires_same_user_and_private_chat(self):
         message = SimpleNamespace(from_user=SimpleNamespace(id=100), chat=SimpleNamespace(id=-1), answer=AsyncMock())
