@@ -51,7 +51,7 @@ async def _request(
                 try:
                     data = await response.json(content_type=None)
                 except (aiohttp.ContentTypeError, ValueError):
-                    data = {}
+                    data = None
 
                 if not 200 <= response.status < 300:
                     if response.status == 404:
@@ -163,9 +163,7 @@ async def create_vpn_client(
     name = f"tg_{user_id}"
     existing = await get_client(name)
     if existing is not None:
-        raise H1APIError(
-            f"Клиент {name} уже существует в H1; проверьте его перед повторной выдачей"
-        )
+        raise H1APIError("Клиент уже существует в H1; требуется сверка перед повторной выдачей")
 
     payload = {
         "name": name,
