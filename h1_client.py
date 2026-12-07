@@ -1,4 +1,5 @@
 import os
+from decimal import Decimal
 from typing import Any
 from urllib.parse import quote, urlsplit
 import aiohttp
@@ -76,6 +77,13 @@ async def get_inbounds() -> list[dict[str, Any]]:
 
 async def get_client(name: str) -> dict[str, Any] | None:
     return await get_client_replica(name)
+
+
+async def set_lte_limit(name: str, limit_bytes: int, bytes_per_gb: int) -> None:
+    if limit_bytes <= 0 or bytes_per_gb <= 0:
+        raise ValueError("Для LTE нужен положительный индивидуальный лимит")
+    gb = float(Decimal(limit_bytes) / Decimal(bytes_per_gb))
+    await _request("POST", f"{client_endpoint(name)}/h1cli", json_body={"bs_limit_gb": gb})
 
 
 def client_endpoint(name: str, node_id: str | None = None) -> str:
