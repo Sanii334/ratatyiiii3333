@@ -137,8 +137,14 @@ async def issue_replacement(path, config, user_id, sub, *, now):
         return False
     async with aiosqlite.connect(path) as db:
         attempt = await one(db, "SELECT new_uuid FROM trial_campaign_replacements WHERE user_id=?", (user_id,))
-        removed = await one(db, "SELECT 1 FROM removed_vpn_profiles WHERE user_id=? AND uuid=?", (user_id, old_uuid))
-    if not removed:
+        eligible_source = await one(db, """
+            SELECT 1 FROM subscriptions s JOIN trial_claims t USING(user_id)
+            WHERE s.user_id=? AND s.vpn_client_id=? AND t.status='claimed'
+              AND (EXISTS (SELECT 1 FROM removed_vpn_profiles r WHERE r.user_id=s.user_id AND r.uuid=s.vpn_client_id)
+                   OR (CASE WHEN s.expires_at NOT GLOB '*[^0-9]*' THEN CAST(s.expires_at AS INTEGER)
+                            ELSE unixepoch(s.expires_at) END) <= ?)
+        """, (user_id, old_uuid, now))
+    if not eligible_source:
         return False
     central = await get_client_replica(name, strict=True)
     if not attempt:

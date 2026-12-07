@@ -82,7 +82,7 @@ class CampaignAndRefunds(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(cap.await_count, 2)
         expiry.assert_awaited_once_with("tg_11", self.now + 259200, 3)
 
-    async def test_replacement_waits_for_verified_removal_and_recovers_lost_response(self):
+    async def test_replacement_requires_absence_and_recovers_lost_response(self):
         self.add_trial(11)
         await trial_campaign.freeze_cohort(self.path, now=self.now)
         subscription = {"vpn_client_id": "test-uuid"}
@@ -93,7 +93,7 @@ class CampaignAndRefunds(unittest.IsolatedAsyncioTestCase):
         with (
             patch.object(trial_campaign, "get_replica_nodes", new_callable=AsyncMock, return_value=nodes),
             patch.object(trial_campaign, "get_client_replica", new_callable=AsyncMock,
-                         side_effect=[None] * 6 + [profile] * 7),
+                         side_effect=[{"uuid": "test-uuid"}] + [None] * 5 + [None] * 6 + [profile] * 7),
             patch.object(trial_campaign, "create_vpn_client", new_callable=AsyncMock, side_effect=TimeoutError) as create,
             patch.object(trial_campaign, "get_lte_node_client", new_callable=AsyncMock, return_value=profile),
             patch.object(trial_campaign, "set_lte_limit", new_callable=AsyncMock),
