@@ -6,7 +6,7 @@ ENV PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1
 COPY requirements.txt ./
 RUN python -m pip install --no-cache-dir -r requirements.txt && python -m pip check
 
-COPY bot.py database.py h1_client.py lte.py platega_client.py tariffs.py ./
+COPY bot.py database.py h1_client.py lte.py platega_client.py refunds.py tariffs.py trial_campaign.py ./
 COPY ops/ ./ops/
 
 CMD ["python", "bot.py"]

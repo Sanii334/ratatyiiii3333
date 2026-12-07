@@ -28,7 +28,7 @@ jobs:
         run: |
           python -m pip install bandit==1.9.4 pip-audit==2.10.1
           python -m pip_audit -r requirements.txt
-          bandit -q -ll -r bot.py database.py h1_client.py lte.py platega_client.py ops
+          bandit -q -ll -r bot.py database.py h1_client.py lte.py platega_client.py refunds.py trial_campaign.py ops
       - name: Scan Git history for secrets
         run: |
           curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' \

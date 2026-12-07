@@ -39,6 +39,8 @@ from lte import (
     monitor_once as check_lte,
     subscription_lines as lte_subscription_lines,
 )
+import refunds
+import trial_campaign
 
 BOT_TOKEN = os.getenv("BOT_TOKEN")
 
@@ -54,6 +56,7 @@ dp = Dispatcher()
 subscription_locks = [asyncio.Lock() for _ in range(64)]
 TRIAL_TARIFF = "Пробный (3 дня)"
 POLAND_AVAILABLE = os.getenv("VPN_POLAND_AVAILABLE", "") == "1"
+TRIAL_CAMPAIGN_ENABLED = os.getenv("TRIAL_CAMPAIGN_ENABLED") == "1"
 try:
     LTE_CONFIG = LTEConfig.from_env()
 except (KeyError, ValueError) as exc:
@@ -357,6 +360,35 @@ async def start(message: Message, command: CommandObject | None = None):
         if inviter_id:
             await register_referral(message.from_user.id, inviter_id)
     await message.answer("☁️ Воздух VPN\n\nВыбери тариф, попробуй VPN на 3 дня или открой свою подписку.", reply_markup=main_keyboard)
+    if (TRIAL_CAMPAIGN_ENABLED and LTE_CONFIG and LTE_CONFIG.replica
+            and await trial_campaign.is_available(DB_NAME, message.from_user.id)):
+        await message.answer("Для тебя доступен повторный пробный период.", reply_markup=campaign_keyboard())
+
+
+def campaign_keyboard():
+    return InlineKeyboardMarkup(inline_keyboard=[[
+        InlineKeyboardButton(text=trial_campaign.TITLE, callback_data=trial_campaign.CALLBACK)
+    ]])
+
+
+@dp.callback_query(F.data == trial_campaign.CALLBACK)
+async def renew_trial(callback: CallbackQuery):
+    if not TRIAL_CAMPAIGN_ENABLED or not LTE_CONFIG or not LTE_CONFIG.replica:
+        await callback.answer("Повторный пробный период пока недоступен.", show_alert=True)
+        return
+    await callback.answer()
+    user_id = callback.from_user.id
+    async with subscription_locks[user_id % len(subscription_locks)]:
+        try:
+            sub = await get_subscription(user_id)
+            if not await cleanup_incomplete(Path(DB_NAME), user_id) and await trial_campaign.activate(
+                DB_NAME, LTE_CONFIG, user_id, sub, now=int(time())
+            ):
+                await callback.message.answer("Повторный пробный период активирован. Ссылка доступна в разделе «Моя подписка».")
+                return
+        except Exception as exc:
+            logger.warning("Не удалось активировать повторный триал: %s", type(exc).__name__)
+    await callback.message.answer("Повторный пробный период сейчас недоступен. Если он ещё не использован, попробуй позже.")
 
 
 @dp.message(F.text == "🌍 Серверы")
@@ -658,6 +690,41 @@ async def payment_monitor(bot: Bot):
         await asyncio.sleep(PAYMENT_CHECK_INTERVAL)
 
 
+async def refund_monitor(bot, admin):
+    while True:
+        try:
+            now = int(time())
+            for payment in await refunds.due_payments(DB_NAME, now=now, interval=3600):
+                try:
+                    observation = refunds.verified_observation(
+                        payment, await get_transaction(payment["transaction_id"]), MERCHANT_ID
+                    )
+                    async with subscription_locks[payment["user_id"] % len(subscription_locks)]:
+                        await refunds.record_observation(DB_NAME, payment, observation, now=now)
+                except (PlategaAPIError, H1APIError) as exc:
+                    logger.warning("Сверка возврата отложена: %s", type(exc).__name__)
+            await refunds.send_notifications(DB_NAME, bot, admin)
+            if os.getenv("PLATEGA_REFUND_REVOKE") == "1":
+                for user_id in await refunds.refund_users(DB_NAME):
+                    async with subscription_locks[user_id % len(subscription_locks)]:
+                        try:
+                            await refunds.revoke_if_no_rights_remain(DB_NAME, user_id, now=now)
+                        except H1APIError as exc:
+                            logger.warning("Отзыв доступа отложен: %s", type(exc).__name__)
+        except Exception as exc:
+            logger.warning("Ошибка сверки возвратов: %s", type(exc).__name__)
+        await asyncio.sleep(60)
+
+
+async def campaign_mail(bot):
+    while user_id := await trial_campaign.claim_mail(DB_NAME, now=int(time())):
+        try:
+            await bot.send_message(user_id, trial_campaign.NOTICE, reply_markup=campaign_keyboard())
+        except Exception as exc:
+            logger.warning("Сообщение кампании не подтверждено Telegram: %s", type(exc).__name__)
+        await asyncio.sleep(0.1)
+
+
 async def process_referrals(bot: Bot):
     for friend_id, inviter_id in await pending_referrals():
         async with subscription_locks[inviter_id % len(subscription_locks)]:
@@ -757,6 +824,12 @@ async def main():
     await check_h1_on_startup()
     bot = Bot(token=BOT_TOKEN)
     monitors = [asyncio.create_task(payment_monitor(bot)), asyncio.create_task(subscription_monitor(bot))]
+    refund_admin = os.getenv("LTE_ADMIN_CHAT_ID", "").strip()
+    if os.getenv("PLATEGA_REFUND_MONITOR") == "1" and refund_admin.isdecimal() and int(refund_admin) > 0 and platega_is_configured():
+        monitors.append(asyncio.create_task(refund_monitor(bot, int(refund_admin))))
+    if (TRIAL_CAMPAIGN_ENABLED and LTE_CONFIG and LTE_CONFIG.replica
+            and os.getenv("TRIAL_CAMPAIGN_MAIL_APPROVED") == "1"):
+        monitors.append(asyncio.create_task(campaign_mail(bot)))
     if LTE_CONFIG:
         monitors.append(asyncio.create_task(lte_monitor(bot, LTE_CONFIG)))
     if CONFIGURED_DB_PATH:
