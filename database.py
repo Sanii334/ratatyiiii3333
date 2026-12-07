@@ -5,6 +5,8 @@ import aiosqlite
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from lte import SCHEMA as LTE_SCHEMA
+from refunds import SCHEMA as REFUND_SCHEMA
+from trial_campaign import SCHEMA as CAMPAIGN_SCHEMA
 
 CONFIGURED_DB_PATH = os.getenv("VOZDUH_DB_PATH", "").strip()
 DB_NAME = CONFIGURED_DB_PATH or os.path.join(
@@ -156,6 +158,8 @@ async def init_db():
                 removed_at TEXT NOT NULL
             );
         """)
+        await db.executescript(REFUND_SCHEMA)
+        await db.executescript(CAMPAIGN_SCHEMA)
         await db.commit()
 
 
@@ -242,7 +246,12 @@ async def referral_counts(inviter_id):
 async def pending_referrals():
     async with aiosqlite.connect(DB_NAME) as db:
         cursor = await db.execute(
-            "SELECT friend_id, inviter_id FROM referrals WHERE state = 'pending' ORDER BY friend_id"
+            """SELECT r.friend_id, r.inviter_id FROM referrals r
+               WHERE r.state = 'pending' AND NOT EXISTS (
+                   SELECT 1 FROM referral_payment_checks c JOIN payment_refund_observations f
+                     ON f.transaction_id=c.payment_id
+                   WHERE c.friend_id=r.friend_id AND f.status='full')
+               ORDER BY r.friend_id"""
         )
         return await cursor.fetchall()
 

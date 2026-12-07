@@ -1,0 +1,120 @@
+import asyncio
+import sqlite3
+import tempfile
+import unittest
+from contextlib import closing
+from pathlib import Path
+from time import time
+from unittest.mock import AsyncMock, patch
+
+import database
+import lte
+import refunds
+import trial_campaign
+from platega_client import PlategaAPIError
+
+
+class CampaignAndRefunds(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.path = Path(temp.name) / "trial.db"
+        self.now = int(time())
+        self.config = lte.Config("pl", (), 99_000_000_000, self.now, 1_000_000_000, 100, 2**30,
+                                 replica=("https://panel.example.test/api", "fixture"), overshoot=20_000_000)
+        with patch.object(database, "DB_NAME", self.path), patch.object(database, "CONFIGURED_DB_PATH", ""):
+            await database.init_db()
+
+    def add_trial(self, user_id):
+        with closing(sqlite3.connect(self.path)) as db, db:
+            db.execute("""
+                INSERT INTO subscriptions(user_id,status,devices,expires_at,vpn_client_id,vpn_key)
+                VALUES (?, 'active', 3, ?, 'test-uuid', 'https://subscription.example.test')
+            """, (user_id, str(self.now - 30)))
+            db.execute("INSERT INTO trial_claims(user_id,claimed_at) VALUES (?, '2020-01-01')", (user_id,))
+
+    def add_paid(self, user_id=11):
+        with closing(sqlite3.connect(self.path)) as db, db:
+            db.execute("""
+                INSERT INTO payments(transaction_id,user_id,tariff,devices,amount,status,created_at,updated_at)
+                VALUES ('txn',?,'Старт',3,81,'issued','now','now')
+            """, (user_id,))
+            db.execute("""
+                INSERT INTO payment_issuance(payment_id,user_id,status,created_at,updated_at)
+                VALUES ('txn',?,'completed','now','now')
+            """, (user_id,))
+
+    def refund(self, status, **data):
+        response = {"id": "txn", "mechantId": "merchant", "status": status,
+                    "paymentDetails": {"amount": 81, "currency": "RUB"}, **data}
+        return refunds.verified_observation({"transaction_id": "txn", "amount": 81}, response, "merchant")
+
+    async def test_frozen_cohort_and_fixed_target_under_retry(self):
+        self.add_trial(11)
+        self.assertEqual(await trial_campaign.freeze_cohort(self.path, now=self.now), 1)
+        self.add_trial(12)
+        self.assertEqual(await trial_campaign.freeze_cohort(self.path, now=self.now + 1), 1)
+        self.assertFalse(await trial_campaign.is_available(self.path, 12))
+        first, second = await asyncio.gather(
+            trial_campaign.claim(self.path, self.config, 11, "test-uuid", now=self.now),
+            trial_campaign.claim(self.path, self.config, 11, "test-uuid", now=self.now + 10),
+        )
+        self.assertEqual(first, second)
+        self.assertEqual(await trial_campaign.claim_mail(self.path, now=self.now), 11)
+        self.assertIsNone(await trial_campaign.claim_mail(self.path, now=self.now))
+
+    async def test_activation_reuses_profile_and_cannot_repeat(self):
+        self.add_trial(11)
+        await trial_campaign.freeze_cohort(self.path, now=self.now)
+        output = {"uuid": "test-uuid", "traffic_limit_bytes": 0, "bs_limit_bytes": 0, "bs_used_local_bytes": 0}
+        confirmed = {**output, "bs_limit_bytes": 100_000_000}
+        subscription = {"vpn_client_id": "test-uuid", "vpn_key": "https://subscription.example.test"}
+        with (
+            patch.object(trial_campaign, "get_client", new_callable=AsyncMock, return_value=output),
+            patch.object(trial_campaign, "get_lte_node_client", new_callable=AsyncMock,
+                         side_effect=[output, confirmed, confirmed]),
+            patch.object(trial_campaign, "set_lte_limit", new_callable=AsyncMock) as cap,
+            patch.object(trial_campaign, "update_client_expiry", new_callable=AsyncMock, return_value=output) as expiry,
+        ):
+            self.assertTrue(await trial_campaign.activate(self.path, self.config, 11, subscription, now=self.now))
+            self.assertFalse(await trial_campaign.activate(self.path, self.config, 11, subscription, now=self.now))
+        self.assertEqual(cap.await_count, 2)
+        expiry.assert_awaited_once_with("tg_11", self.now + 259200, 3)
+
+    async def test_refunds_validate_and_deduplicate_authenticated_status(self):
+        self.add_paid()
+        pending, = await refunds.due_payments(self.path, now=self.now, interval=60)
+        observations = (self.refund("PARTIALLY_REFUNDED", refundedAmount=25),
+                        self.refund("DISPUTED"), self.refund("CHARGEBACKED", refundedAmount=81))
+        for observation in observations * 2:
+            await refunds.record_observation(self.path, pending, observation, now=self.now)
+        with self.assertRaises(PlategaAPIError):
+            self.refund("CHARGEBACKED", mechantId="other")
+        with self.assertRaises(PlategaAPIError):
+            self.refund("CHARGEBACKED", refundedAmount=25)
+        with closing(sqlite3.connect(self.path)) as db:
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM payment_refund_observations").fetchone(), (3,))
+            self.assertEqual(db.execute("SELECT status FROM payments").fetchone(), ("issued",))
+        self.assertEqual(await refunds.due_payments(self.path, now=self.now + 70, interval=60), [])
+
+    async def test_full_refund_expires_only_verified_profile_and_keeps_history(self):
+        self.add_trial(11)
+        self.add_paid()
+        with closing(sqlite3.connect(self.path)) as db, db:
+            db.execute("UPDATE subscriptions SET tariff='Старт' WHERE user_id=11")
+            db.execute("INSERT INTO managed_vpn_profiles(user_id,uuid) VALUES (11,'test-uuid')")
+        pending, = await refunds.due_payments(self.path, now=self.now, interval=60)
+        await refunds.record_observation(self.path, pending, self.refund("CHARGEBACKED"), now=self.now)
+        future = {"uuid": "test-uuid", "expires_at": self.now + 1}
+        ended = {"uuid": "test-uuid", "expires_at": self.now - 60}
+        with (
+            patch.object(refunds, "get_replica_nodes", new_callable=AsyncMock, return_value=list("abcde")),
+            patch.object(refunds, "get_client_replica", new_callable=AsyncMock, side_effect=[future] * 6 + [ended] * 6),
+            patch.object(refunds, "update_client_expiry", new_callable=AsyncMock) as update,
+        ):
+            self.assertTrue(await refunds.revoke_if_no_rights_remain(self.path, 11, now=self.now))
+            self.assertFalse(await refunds.revoke_if_no_rights_remain(self.path, 11, now=self.now))
+        update.assert_awaited_once_with("tg_11", self.now - 60)
+        with closing(sqlite3.connect(self.path)) as db:
+            self.assertEqual(db.execute("SELECT status FROM subscriptions").fetchone(), ("revoked",))
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM trial_claims").fetchone(), (1,))
