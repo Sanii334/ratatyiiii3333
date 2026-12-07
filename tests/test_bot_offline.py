@@ -156,6 +156,21 @@ class OfflineBotTests(unittest.IsolatedAsyncioTestCase):
         self.h1.assert_not_awaited()
         self.assertEqual((await database.get_subscription(42))["vpn_client_id"], "existing-uuid")
 
+    async def test_known_removed_trial_can_purchase_before_old_expiry(self):
+        await self.save_plan(42, 3)
+        async with database.aiosqlite.connect(database.DB_NAME) as db:
+            await db.execute("INSERT INTO removed_vpn_profiles VALUES ('existing-uuid',42,'old','removed')")
+            await db.commit()
+        replacement = {"uuid": "new-uuid", "subscription_url": "https://example.invalid/reissued"}
+        missing = bot.H1NotFound("missing client")
+        missing.client_missing = True
+        self.h1.return_value = replacement
+        with patch.object(bot, "update_client_expiry", side_effect=[missing, replacement]):
+            result = await bot.process_payment("test-payment", 42)
+        self.h1.assert_awaited_once_with(user_id=42, days=30, device_limit=3)
+        self.assertEqual(result["subscription_url"], replacement["subscription_url"])
+        self.assertEqual((await database.get_subscription(42))["vpn_client_id"], replacement["uuid"])
+
     async def test_trial_is_created_once_and_paid_purchase_reuses_client(self):
         message = SimpleNamespace(from_user=SimpleNamespace(id=42, username=None), answer=AsyncMock())
         await bot.trial_period(message)
