@@ -111,6 +111,19 @@ async def show_lte_admin_report(message: Message):
     await message.answer(report)
 
 
+@dp.message(Command("trial_stats"), F.chat.type == "private")
+async def show_trial_stats(message: Message):
+    admin = os.getenv("LTE_ADMIN_CHAT_ID", "").strip()
+    if message.from_user is None or str(message.from_user.id) != admin or str(message.chat.id) != admin:
+        return
+    participants, activations, buyers = await trial_campaign.stats(DB_NAME)
+    conversion = f"{buyers / activations:.1%}" if activations else "—"
+    await message.answer(
+        f"Участников: {participants}\nАктиваций: {activations}\n"
+        f"Купили после активации: {buyers}\nКонверсия среди активировавших: {conversion}"
+    )
+
+
 def expiry_seconds(subscription):
     value = subscription.get("expires_at") if subscription else None
     if not value:
@@ -387,7 +400,7 @@ async def renew_trial(callback: CallbackQuery):
     async with subscription_locks[user_id % len(subscription_locks)]:
         try:
             sub = await get_subscription(user_id)
-            if not await cleanup_incomplete(Path(DB_NAME), user_id) and await trial_campaign.activate(
+            if not await cleanup_incomplete(Path(DB_NAME), user_id) and await trial_campaign.issue_replacement(
                 DB_NAME, LTE_CONFIG, user_id, sub, now=int(time())
             ):
                 await callback.message.answer("Повторный пробный период активирован. Ссылка доступна в разделе «Моя подписка».")
