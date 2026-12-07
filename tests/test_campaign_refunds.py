@@ -82,6 +82,38 @@ class CampaignAndRefunds(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(cap.await_count, 2)
         expiry.assert_awaited_once_with("tg_11", self.now + 259200, 3)
 
+    async def test_replacement_requires_absence_and_recovers_lost_response(self):
+        self.add_trial(11)
+        await trial_campaign.freeze_cohort(self.path, now=self.now)
+        subscription = {"vpn_client_id": "test-uuid"}
+        nodes = tuple("abcde")
+        profile = {"uuid": "new-uuid", "traffic_limit_bytes": 0, "bs_limit_bytes": 100_000_000,
+                   "bs_used_local_bytes": 0, "expires_at": self.now + 259200, "device_limit": 3,
+                   "subscription_url": "https://subscription.example.test/new"}
+        with (
+            patch.object(trial_campaign, "get_replica_nodes", new_callable=AsyncMock, return_value=nodes),
+            patch.object(trial_campaign, "get_client_replica", new_callable=AsyncMock,
+                         side_effect=[{"uuid": "test-uuid"}] + [None] * 5 + [None] * 6 + [profile] * 7),
+            patch.object(trial_campaign, "create_vpn_client", new_callable=AsyncMock, side_effect=TimeoutError) as create,
+            patch.object(trial_campaign, "get_lte_node_client", new_callable=AsyncMock, return_value=profile),
+            patch.object(trial_campaign, "set_lte_limit", new_callable=AsyncMock),
+            patch.object(trial_campaign, "update_client_expiry", new_callable=AsyncMock, return_value=profile),
+        ):
+            self.assertFalse(await trial_campaign.issue_replacement(self.path, self.config, 11, subscription, now=self.now))
+            create.assert_not_awaited()
+            with closing(sqlite3.connect(self.path)) as db, db:
+                db.execute("INSERT INTO removed_vpn_profiles VALUES ('test-uuid',11,'old','old')")
+            with self.assertRaises(TimeoutError):
+                await trial_campaign.issue_replacement(self.path, self.config, 11, subscription, now=self.now)
+            self.assertTrue(await trial_campaign.issue_replacement(self.path, self.config, 11, subscription, now=self.now + 1))
+            self.assertFalse(await trial_campaign.issue_replacement(self.path, self.config, 11, subscription, now=self.now + 2))
+            create.assert_awaited_once_with(11, 3, 3)
+        self.assertEqual(await trial_campaign.stats(self.path), (1, 1, 0))
+        self.add_paid()
+        with closing(sqlite3.connect(self.path)) as db, db:
+            db.execute("UPDATE payments SET created_at=datetime(?, 'unixepoch')", (self.now + 2,))
+        self.assertEqual(await trial_campaign.stats(self.path), (1, 1, 1))
+
     async def test_refunds_validate_and_deduplicate_authenticated_status(self):
         self.add_paid()
         pending, = await refunds.due_payments(self.path, now=self.now, interval=60)

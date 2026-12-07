@@ -19,6 +19,7 @@ from aiogram.types import Message, CallbackQuery, ReplyKeyboardMarkup, KeyboardB
 
 from database import (
     CONFIGURED_DB_PATH, DB_NAME, init_db, get_subscription, save_subscription, upgrade_subscription_devices,
+    profile_was_removed,
     save_payment, get_payment, get_pending_payments, update_payment_status, confirm_payment,
     claim_payment_issuance, finish_payment_issuance, fail_payment_issuance,
     claim_trial, finish_trial_claim, cancel_trial_claim, expiry_target, register_referral, referral_counts,
@@ -109,6 +110,19 @@ async def show_lte_admin_report(message: Message):
         logger.warning("Не удалось прочитать сводку LTE: %s", type(exc).__name__)
         report = "Сводка LTE временно недоступна."
     await message.answer(report)
+
+
+@dp.message(Command("trial_stats"), F.chat.type == "private")
+async def show_trial_stats(message: Message):
+    admin = os.getenv("LTE_ADMIN_CHAT_ID", "").strip()
+    if message.from_user is None or str(message.from_user.id) != admin or str(message.chat.id) != admin:
+        return
+    participants, activations, buyers = await trial_campaign.stats(DB_NAME)
+    conversion = f"{buyers / activations:.1%}" if activations else "—"
+    await message.answer(
+        f"Участников: {participants}\nАктиваций: {activations}\n"
+        f"Купили после активации: {buyers}\nКонверсия среди активировавших: {conversion}"
+    )
 
 
 def expiry_seconds(subscription):
@@ -204,6 +218,7 @@ async def issue_subscription_after_verified_payment(*, payment_id: str, user_id:
         if subscription and subscription.get("vpn_client_id"):
             previous_expiry = expiry_seconds(subscription)
             now = int(datetime.now(timezone.utc).timestamp())
+            removed = await profile_was_removed(user_id, subscription["vpn_client_id"])
             target = await expiry_target(
                 f"payment:{payment_id}", user_id,
                 max(previous_expiry, now) + days * 86400,
@@ -212,8 +227,8 @@ async def issue_subscription_after_verified_payment(*, payment_id: str, user_id:
             created = False
             try:
                 client = await update_client_expiry(client_name, target, devices)
-            except H1NotFound:
-                if previous_expiry > now:
+            except H1NotFound as exc:
+                if previous_expiry > now and not (removed and exc.client_missing):
                     raise
                 provisioned, direct_create = await create_paid_client(user_id, days, devices)
                 client = await update_client_expiry(client_name, target, devices)
@@ -221,7 +236,7 @@ async def issue_subscription_after_verified_payment(*, payment_id: str, user_id:
 
             client_id = subscription["vpn_client_id"]
             subscription_key = subscription["vpn_key"]
-            if previous_expiry <= now:
+            if previous_expiry <= now or removed:
                 panel_id = client.get("uuid") or client.get("id")
                 subscription_key = client.get("subscription_url") or client.get("sub_url")
                 if not panel_id or not isinstance(subscription_key, str) or not subscription_key.startswith("https://"):
@@ -387,7 +402,7 @@ async def renew_trial(callback: CallbackQuery):
     async with subscription_locks[user_id % len(subscription_locks)]:
         try:
             sub = await get_subscription(user_id)
-            if not await cleanup_incomplete(Path(DB_NAME), user_id) and await trial_campaign.activate(
+            if not await cleanup_incomplete(Path(DB_NAME), user_id) and await trial_campaign.issue_replacement(
                 DB_NAME, LTE_CONFIG, user_id, sub, now=int(time())
             ):
                 await callback.message.answer("Повторный пробный период активирован. Ссылка доступна в разделе «Моя подписка».")

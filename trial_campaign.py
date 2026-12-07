@@ -2,8 +2,12 @@
 
 import aiosqlite
 
-from h1_client import H1APIError, get_client, get_lte_node_client, set_lte_limit, update_client_expiry
+from h1_client import (
+    H1APIError, create_vpn_client, get_client, get_client_replica, get_lte_node_client,
+    get_replica_nodes, set_lte_limit, update_client_expiry,
+)
 from lte import one
+from ops.profile_cleanup import EXPECTED_REPLICAS
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS trial_campaign (
@@ -16,24 +20,43 @@ CREATE TABLE IF NOT EXISTS trial_campaign_members (
     activated_at INTEGER,
     mail_claimed_at INTEGER
 );
+CREATE TABLE IF NOT EXISTS trial_campaign_replacements (
+    user_id INTEGER PRIMARY KEY,
+    new_uuid TEXT
+);
 """
 
 TITLE = "Обновить пробный период"
 CALLBACK = "trial_campaign:activate"
-NOTICE = """☁️ Большое обновление Воздух VPN!
+NOTICE = """☁️ Воздух VPN обновился!
 
-Мы обновили инфраструктуру и добавили новую LTE-локацию.
-
-В честь обновления дарим вам:
+В честь обновления мы дарим вам новый пробный период:
 
 🎁 3 дня бесплатного VPN
 📶 100 МБ LTE-трафика
 🌍 5 безлимитных локаций
 📱 До 3 устройств
 
-Нажмите кнопку ниже, чтобы активировать обновленный пробный период.
+Нажмите кнопку «Обновить пробный период», чтобы получить новую подписку.
 
 Предложение доступно один раз."""
+
+
+async def stats(path):
+    async with aiosqlite.connect(path) as db:
+        return await one(db, """
+            SELECT COUNT(*), COUNT(m.activated_at),
+                   COUNT(CASE WHEN m.activated_at IS NOT NULL AND EXISTS (
+                       SELECT 1 FROM payments p JOIN payment_issuance i
+                           ON i.payment_id = p.transaction_id AND i.user_id = p.user_id
+                       WHERE p.user_id = m.user_id AND p.kind = 'subscription'
+                         AND p.status = 'issued' AND i.status = 'completed'
+                         AND unixepoch(p.created_at) >= m.activated_at
+                         AND NOT EXISTS (SELECT 1 FROM payment_refund_observations f
+                                         WHERE f.transaction_id=p.transaction_id AND f.status='full')
+                   ) THEN 1 END)
+            FROM trial_campaign_members m
+        """)
 
 
 async def freeze_cohort(path, *, now):
@@ -61,7 +84,7 @@ async def is_available(path, user_id):
         """, (user_id,)))
 
 
-async def claim(path, config, user_id, uuid, *, now):
+async def claim(path, config, user_id, uuid, *, now, replacement=False):
     async with aiosqlite.connect(path) as db:
         await db.execute("BEGIN IMMEDIATE")
         row = await one(db, """
@@ -73,7 +96,8 @@ async def claim(path, config, user_id, uuid, *, now):
               AND NOT EXISTS (SELECT 1 FROM payment_issuance i WHERE i.user_id = m.user_id)
               AND NOT EXISTS (SELECT 1 FROM payments p WHERE p.user_id = m.user_id
                               AND p.status IN ('confirmed','processing','issued','chargebacked'))
-        """, (user_id,))
+              AND NOT EXISTS (SELECT 1 FROM service_entitlements e WHERE e.user_id=m.user_id AND e.expires_at > ?)
+        """, (user_id, now))
         if not row or row[1] != uuid or not 0 <= now - config.balance_checked_at <= config.balance_max_age:
             return
         previous, _, expiry = row
@@ -93,7 +117,7 @@ async def claim(path, config, user_id, uuid, *, now):
             return
         if await one(db, "SELECT 1 FROM subscription_expiry_targets WHERE user_id = ? AND applied = 0", (user_id,)):
             return
-        target = max(now, expiry or 0) + 3 * 86400
+        target = (now if replacement else max(now, expiry or 0)) + 3 * 86400
         await db.execute("INSERT INTO subscription_expiry_targets VALUES (?, ?, ?, 0)", (f"campaign:{user_id}", user_id, target))
         await db.execute("INSERT INTO lte_allocations VALUES (?, 'trial', ?)", (user_id, config.trial))
         await db.execute("INSERT INTO lte_usage(user_id, profile_uuid, expected_limit) VALUES (?, ?, ?)",
@@ -101,6 +125,109 @@ async def claim(path, config, user_id, uuid, *, now):
         await db.execute("UPDATE trial_campaign_members SET target_expiry=? WHERE user_id=?", (target, user_id))
         await db.commit()
         return target
+
+
+async def issue_replacement(path, config, user_id, sub, *, now):
+    if not config.replica or not sub or not sub.get("vpn_client_id") or not await is_available(path, user_id):
+        return False
+    old_uuid = sub["vpn_client_id"]
+    name = f"tg_{user_id}"
+    nodes = await get_replica_nodes()
+    if len(nodes) != EXPECTED_REPLICAS:
+        return False
+    async with aiosqlite.connect(path) as db:
+        attempt = await one(db, "SELECT new_uuid FROM trial_campaign_replacements WHERE user_id=?", (user_id,))
+        eligible_source = await one(db, """
+            SELECT 1 FROM subscriptions s JOIN trial_claims t USING(user_id)
+            WHERE s.user_id=? AND s.vpn_client_id=? AND t.status='claimed'
+              AND (EXISTS (SELECT 1 FROM removed_vpn_profiles r WHERE r.user_id=s.user_id AND r.uuid=s.vpn_client_id)
+                   OR (CASE WHEN s.expires_at NOT GLOB '*[^0-9]*' THEN CAST(s.expires_at AS INTEGER)
+                            ELSE unixepoch(s.expires_at) END) <= ?)
+        """, (user_id, old_uuid, now))
+    if not eligible_source:
+        return False
+    central = await get_client_replica(name, strict=True)
+    if not attempt:
+        for node in nodes:
+            if await get_client_replica(name, node, strict=True) is not None:
+                return False
+        if central is not None:
+            return False
+    target = await claim(path, config, user_id, old_uuid, now=now, replacement=True)
+    if not target or target <= now:
+        return False
+
+    if not attempt:
+        async with aiosqlite.connect(path) as db:
+            inserted = await db.execute("INSERT OR IGNORE INTO trial_campaign_replacements VALUES (?,NULL)", (user_id,))
+            await db.commit()
+            if inserted.rowcount != 1:
+                return False
+        central = await create_vpn_client(user_id, 3, 3)
+
+    # A failed create can have succeeded remotely. Never send a second create for this reservation.
+    new_uuid = central.get("uuid") if central else None
+    if not new_uuid or new_uuid == old_uuid or (attempt and attempt[0] not in (None, new_uuid)):
+        return False
+    async with aiosqlite.connect(path) as db:
+        await db.execute("UPDATE trial_campaign_replacements SET new_uuid=? WHERE user_id=? AND new_uuid IS NULL",
+                         (new_uuid, user_id))
+        recorded = await one(db, "SELECT new_uuid FROM trial_campaign_replacements WHERE user_id=?", (user_id,))
+        await db.commit()
+    if recorded[0] != new_uuid:
+        return False
+
+    for panel in (None, config.replica):
+        await set_lte_limit(name, config.trial, config.h1_unit, panel=panel)
+    local = await get_lte_node_client(name, config.replica)
+    if (local.get("uuid") != new_uuid or local.get("bs_limit_bytes") != config.trial
+            or local.get("traffic_limit_bytes") != 0 or local.get("banned") or local.get("frozen")
+            or not isinstance(local.get("bs_used_local_bytes"), int)
+            or not 0 <= local["bs_used_local_bytes"] < config.trial):
+        return False
+    updated = await update_client_expiry(name, target, 3)
+    if updated.get("uuid") != new_uuid:
+        return False
+    for node in (None, *nodes):
+        profile = await get_client_replica(name, node, strict=True)
+        if (not profile or profile.get("uuid") != new_uuid or profile.get("traffic_limit_bytes") != 0
+                or str(profile.get("expires_at")) != str(target) or profile.get("banned") or profile.get("frozen")):
+            return False
+        if node is None:
+            if str(profile.get("device_limit")) != "3" or profile.get("bs_limit_bytes") != config.trial:
+                return False
+            link = profile.get("subscription_url") or profile.get("sub_url")
+    if not isinstance(link, str) or not link.startswith("https://"):
+        return False
+
+    async with aiosqlite.connect(path) as db:
+        await db.execute("BEGIN IMMEDIATE")
+        member = await db.execute("""
+            UPDATE trial_campaign_members SET activated_at=?
+            WHERE user_id=? AND activated_at IS NULL AND target_expiry=?
+              AND NOT EXISTS (SELECT 1 FROM payment_issuance i WHERE i.user_id=trial_campaign_members.user_id)
+              AND NOT EXISTS (SELECT 1 FROM payments p WHERE p.user_id=trial_campaign_members.user_id
+                              AND p.status IN ('confirmed','processing','issued','chargebacked'))
+              AND NOT EXISTS (SELECT 1 FROM service_entitlements e WHERE e.user_id=trial_campaign_members.user_id
+                              AND e.expires_at > ?)
+        """, (now, user_id, target, now))
+        subscription = await db.execute("""
+            UPDATE subscriptions SET status='active', expires_at=datetime(?, 'unixepoch'), devices=3,
+                vpn_client_id=?, vpn_key=? WHERE user_id=? AND vpn_client_id=?
+        """, (target, new_uuid, link, user_id, old_uuid))
+        if member.rowcount != 1 or subscription.rowcount != 1:
+            return False
+        await db.execute("""
+            INSERT INTO managed_vpn_profiles(user_id, uuid) VALUES (?,?)
+            ON CONFLICT(user_id) DO UPDATE SET uuid=excluded.uuid, warned_at=NULL, warned_expiry=NULL, state='live'
+        """, (user_id, new_uuid))
+        await db.execute("UPDATE subscription_expiry_targets SET applied=1 WHERE operation_id=?", (f"campaign:{user_id}",))
+        await db.execute("""
+            UPDATE lte_usage SET profile_uuid=?, applied_quota=?, native_bytes=?, used_bytes=?, sampled_at=?
+            WHERE user_id=? AND profile_uuid=?
+        """, (new_uuid, config.trial, local["bs_used_local_bytes"], local["bs_used_local_bytes"], now, user_id, old_uuid))
+        await db.commit()
+    return True
 
 
 async def activate(path, config, user_id, sub, *, now):

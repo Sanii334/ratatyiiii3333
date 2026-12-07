@@ -163,6 +163,14 @@ async def init_db():
         await db.commit()
 
 
+async def profile_was_removed(user_id, profile_uuid):
+    async with aiosqlite.connect(DB_NAME) as db:
+        async with db.execute(
+            "SELECT 1 FROM removed_vpn_profiles WHERE user_id=? AND uuid=?", (user_id, profile_uuid)
+        ) as cursor:
+            return await cursor.fetchone() is not None
+
+
 async def get_subscription(user_id):
     async with aiosqlite.connect(DB_NAME) as db:
         db.row_factory = aiosqlite.Row
