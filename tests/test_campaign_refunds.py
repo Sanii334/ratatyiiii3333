@@ -61,6 +61,8 @@ class CampaignAndRefunds(unittest.IsolatedAsyncioTestCase):
             trial_campaign.claim(self.path, self.config, 11, "test-uuid", now=self.now + 10),
         )
         self.assertEqual(first, second)
+        self.assertIsNone(await trial_campaign.claim_mail(self.path, now=self.now))
+        await trial_campaign.opt_in(self.path, 11, now=self.now)
         self.assertEqual(await trial_campaign.claim_mail(self.path, now=self.now), 11)
         self.assertIsNone(await trial_campaign.claim_mail(self.path, now=self.now))
 
@@ -72,8 +74,11 @@ class CampaignAndRefunds(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await trial_campaign.freeze_restart_audience(self.path), 4)
         self.add_trial(15)
         self.assertEqual(await trial_campaign.freeze_restart_audience(self.path), 4)
-        results = await asyncio.gather(*(trial_campaign.claim_mail(self.path, now=self.now) for _ in range(4)))
-        self.assertCountEqual(results, [11, 12, 13, 14])
+        for user in (11, 12, 13):
+            await trial_campaign.opt_in(self.path, user, now=self.now)
+        await trial_campaign.opt_out(self.path, 13)
+        results = await asyncio.gather(*(trial_campaign.claim_mail(self.path, now=self.now) for _ in range(2)))
+        self.assertCountEqual(results, [11, 12])
         self.assertIsNone(await trial_campaign.claim_mail(self.path, now=self.now))
 
     async def test_activation_reuses_profile_and_cannot_repeat(self):

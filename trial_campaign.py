@@ -29,6 +29,10 @@ CREATE TABLE IF NOT EXISTS restart_mail_audience (
     attempted_at INTEGER
 );
 CREATE TABLE IF NOT EXISTS marketing_opt_out (user_id INTEGER PRIMARY KEY);
+CREATE TABLE IF NOT EXISTS marketing_opt_in (
+    user_id INTEGER PRIMARY KEY,
+    consented_at INTEGER NOT NULL
+);
 CREATE TABLE IF NOT EXISTS campaign_mail_outcomes (
     user_id INTEGER PRIMARY KEY,
     outcome TEXT NOT NULL CHECK(outcome IN ('sent','blocked','unconfirmed'))
@@ -320,7 +324,9 @@ async def claim_mail(path, *, now):
             row = await one(db, """
                 UPDATE restart_mail_audience SET attempted_at=?
                 WHERE user_id=(SELECT MIN(r.user_id) FROM restart_mail_audience r
-                               WHERE attempted_at IS NULL AND NOT EXISTS (
+                               WHERE attempted_at IS NULL
+                                 AND EXISTS (SELECT 1 FROM marketing_opt_in i WHERE i.user_id=r.user_id)
+                                 AND NOT EXISTS (
                                    SELECT 1 FROM marketing_opt_out o WHERE o.user_id=r.user_id))
                 RETURNING user_id
             """, (now,))
@@ -328,7 +334,9 @@ async def claim_mail(path, *, now):
             row = await one(db, """
                 UPDATE trial_campaign_members SET mail_claimed_at=?
                 WHERE user_id=(SELECT MIN(m.user_id) FROM trial_campaign_members m
-                               WHERE mail_claimed_at IS NULL AND activated_at IS NULL AND NOT EXISTS (
+                               WHERE mail_claimed_at IS NULL AND activated_at IS NULL
+                                 AND EXISTS (SELECT 1 FROM marketing_opt_in i WHERE i.user_id=m.user_id)
+                                 AND NOT EXISTS (
                                    SELECT 1 FROM marketing_opt_out o WHERE o.user_id=m.user_id))
                 RETURNING user_id
             """, (now,))
@@ -339,6 +347,14 @@ async def claim_mail(path, *, now):
 async def opt_out(path, user_id):
     async with aiosqlite.connect(path) as db:
         await db.execute("INSERT OR IGNORE INTO marketing_opt_out VALUES (?)", (user_id,))
+        await db.execute("DELETE FROM marketing_opt_in WHERE user_id=?", (user_id,))
+        await db.commit()
+
+
+async def opt_in(path, user_id, *, now):
+    async with aiosqlite.connect(path) as db:
+        await db.execute("INSERT OR REPLACE INTO marketing_opt_in VALUES (?, ?)", (user_id, now))
+        await db.execute("DELETE FROM marketing_opt_out WHERE user_id=?", (user_id,))
         await db.commit()
 
 
