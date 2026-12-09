@@ -17,6 +17,7 @@ ELIGIBLE = """
     FROM subscriptions s JOIN managed_vpn_profiles p ON p.user_id = s.user_id
     WHERE s.status = 'active' AND s.vpn_client_id = p.uuid AND p.state != 'removed'
     AND julianday(s.expires_at) <= julianday(?, '-2 days')
+    AND NOT EXISTS (SELECT 1 FROM service_entitlements e WHERE e.user_id = s.user_id)
     AND NOT EXISTS (SELECT 1 FROM payments WHERE user_id = s.user_id
         AND status IN ('pending', 'confirmed', 'processing'))
     AND NOT EXISTS (SELECT 1 FROM payment_issuance WHERE user_id = s.user_id AND status = 'processing')

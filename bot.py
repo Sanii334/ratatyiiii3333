@@ -400,6 +400,12 @@ async def stop_ads(message: Message):
     await message.answer("Вы отписались от рекламных сообщений. Уведомления о подписке останутся.")
 
 
+@dp.message(Command("subscribe_ads"), F.chat.type == "private")
+async def subscribe_ads(message: Message):
+    await trial_campaign.opt_in(DB_NAME, message.from_user.id, now=int(time()))
+    await message.answer("Вы подписались на рекламные сообщения. Отписаться можно командой /stop_ads.")
+
+
 @dp.callback_query(F.data == "campaign:stop_ads", F.message.chat.type == "private")
 async def stop_ads_from_campaign(callback: CallbackQuery):
     await trial_campaign.opt_out(DB_NAME, callback.from_user.id)
