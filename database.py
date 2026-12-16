@@ -251,15 +251,16 @@ async def referral_counts(inviter_id):
         return await cursor.fetchone()
 
 
-async def pending_referrals():
+async def pending_referrals(*, friend_id=None):
     async with aiosqlite.connect(DB_NAME) as db:
         cursor = await db.execute(
             """SELECT r.friend_id, r.inviter_id FROM referrals r
-               WHERE r.state = 'pending' AND NOT EXISTS (
+               WHERE r.state = 'pending' AND (? IS NULL OR r.friend_id = ?) AND NOT EXISTS (
                    SELECT 1 FROM referral_payment_checks c JOIN payment_refund_observations f
                      ON f.transaction_id=c.payment_id
                    WHERE c.friend_id=r.friend_id AND f.status='full')
-               ORDER BY r.friend_id"""
+               ORDER BY r.friend_id""",
+            (friend_id, friend_id),
         )
         return await cursor.fetchall()
 

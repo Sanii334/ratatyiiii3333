@@ -4,6 +4,7 @@ import os
 import math
 import re
 from collections import OrderedDict
+from contextlib import AsyncExitStack
 from tariffs import SUBSCRIPTION_DAYS, TARIFFS, matches_upgrade_order, upgrade_price
 from decimal import Decimal, InvalidOperation
 from datetime import datetime, timezone
@@ -165,6 +166,7 @@ help_keyboard = InlineKeyboardMarkup(
         [InlineKeyboardButton(text="💬 Написать в поддержку", url=SUPPORT_URL)],
         [InlineKeyboardButton(text="🔒 Политика конфиденциальности", url=PRIVACY_URL)],
         [InlineKeyboardButton(text="📄 Публичная оферта", url=OFFER_URL)],
+        [InlineKeyboardButton(text="Подписаться на новости", callback_data="campaign:subscribe_ads")],
     ]
 )
 
@@ -404,6 +406,12 @@ async def stop_ads(message: Message):
 async def subscribe_ads(message: Message):
     await trial_campaign.opt_in(DB_NAME, message.from_user.id, now=int(time()))
     await message.answer("Вы подписались на рекламные сообщения. Отписаться можно командой /stop_ads.")
+
+
+@dp.callback_query(F.data == "campaign:subscribe_ads", F.message.chat.type == "private")
+async def subscribe_ads_from_help(callback: CallbackQuery):
+    await trial_campaign.opt_in(DB_NAME, callback.from_user.id, now=int(time()))
+    await callback.answer("Вы подписались на новости. Можно отписаться командой /stop_ads.", show_alert=True)
 
 
 @dp.callback_query(F.data == "campaign:stop_ads", F.message.chat.type == "private")
@@ -760,7 +768,8 @@ async def refund_monitor(bot, admin):
                 for user_id in await refunds.refund_users(DB_NAME):
                     async with subscription_locks[user_id % len(subscription_locks)]:
                         try:
-                            await refunds.revoke_if_no_rights_remain(DB_NAME, user_id, now=now)
+                            if not await refunds.adjust_latest_refunded_change(DB_NAME, user_id, now=now):
+                                await refunds.revoke_if_no_rights_remain(DB_NAME, user_id, now=now)
                         except H1APIError as exc:
                             logger.warning("Отзыв доступа отложен: %s", type(exc).__name__)
         except Exception as exc:
@@ -773,23 +782,34 @@ async def campaign_mail(bot):
         *campaign_keyboard().inline_keyboard,
         [InlineKeyboardButton(text="Отписаться от рассылки", callback_data="campaign:stop_ads")],
     ])
-    while user_id := await trial_campaign.claim_mail(DB_NAME, now=int(time())):
+    while True:
         try:
-            await bot.send_message(user_id, trial_campaign.NOTICE, reply_markup=keyboard)
-        except TelegramForbiddenError:
-            await trial_campaign.record_mail_outcome(DB_NAME, user_id, "blocked")
+            while user_id := await trial_campaign.claim_mail(DB_NAME, now=int(time())):
+                try:
+                    await bot.send_message(user_id, trial_campaign.NOTICE, reply_markup=keyboard)
+                except TelegramForbiddenError:
+                    outcome = "blocked"
+                except Exception as exc:
+                    logger.warning("Сообщение кампании не подтверждено Telegram: %s", type(exc).__name__)
+                    outcome = "unconfirmed"
+                else:
+                    outcome = "sent"
+                await trial_campaign.record_mail_outcome(DB_NAME, user_id, outcome)
+                await asyncio.sleep(0.1)
         except Exception as exc:
-            logger.warning("Сообщение кампании не подтверждено Telegram: %s", type(exc).__name__)
-            await trial_campaign.record_mail_outcome(DB_NAME, user_id, "unconfirmed")
-        else:
-            await trial_campaign.record_mail_outcome(DB_NAME, user_id, "sent")
-        await asyncio.sleep(0.1)
+            logger.warning("Ошибка очереди рассылки: %s", type(exc).__name__)
+        await asyncio.sleep(60)
 
 
 async def process_referrals(bot: Bot):
     for friend_id, inviter_id in await pending_referrals():
-        async with subscription_locks[inviter_id % len(subscription_locks)]:
+        lock_indices = sorted({user_id % len(subscription_locks) for user_id in (friend_id, inviter_id)})
+        async with AsyncExitStack() as locks:
+            for index in lock_indices:
+                await locks.enter_async_context(subscription_locks[index])
             try:
+                if not await pending_referrals(friend_id=friend_id):
+                    continue
                 subscription = await get_subscription(inviter_id)
                 target = await expiry_target(
                     f"referral:{friend_id}", inviter_id, expiry_seconds(subscription) + 7 * 86400,
