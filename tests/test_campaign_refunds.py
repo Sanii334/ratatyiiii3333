@@ -170,6 +170,37 @@ class CampaignAndRefunds(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(db.execute("SELECT status FROM subscriptions").fetchone(), ("revoked",))
             self.assertEqual(db.execute("SELECT COUNT(*) FROM trial_claims").fetchone(), (1,))
 
+    async def test_refund_of_latest_upgrade_restores_paid_tier_and_keeps_expiry(self):
+        self.add_trial(11)
+        self.add_paid()
+        expiry = self.now + 86400
+        with closing(sqlite3.connect(self.path)) as db, db:
+            db.execute("UPDATE subscriptions SET tariff='Комфорт',devices=5,expires_at=? WHERE user_id=11", (str(expiry),))
+            db.execute("INSERT INTO managed_vpn_profiles(user_id,uuid) VALUES (11,'test-uuid')")
+            db.execute("UPDATE payment_issuance SET updated_at='2026-01-01' WHERE payment_id='txn'")
+            db.execute("""
+                INSERT INTO payments(transaction_id,user_id,tariff,devices,amount,status,created_at,updated_at,kind)
+                VALUES ('upgrade',11,'Комфорт',5,50,'issued','2026-01-02','2026-01-02','upgrade')
+            """)
+            db.execute("""
+                INSERT INTO payment_issuance(payment_id,user_id,status,created_at,updated_at)
+                VALUES ('upgrade',11,'completed','2026-01-02','2026-01-02')
+            """)
+            db.execute("INSERT INTO payment_refund_observations(transaction_id,status,amount_kopecks) VALUES ('upgrade','full',5000)")
+        original = {"uuid": "test-uuid", "expires_at": expiry, "device_limit": 5}
+        restored = {**original, "device_limit": 3}
+        with (
+            patch.object(refunds, "get_replica_nodes", new_callable=AsyncMock, return_value=list("abcde")),
+            patch.object(refunds, "get_client_replica", new_callable=AsyncMock, side_effect=[original] * 6 + [restored] * 6),
+            patch.object(refunds, "update_client_expiry", new_callable=AsyncMock) as update,
+        ):
+            self.assertTrue(await refunds.adjust_latest_refunded_change(self.path, 11, now=self.now))
+            self.assertFalse(await refunds.adjust_latest_refunded_change(self.path, 11, now=self.now))
+        update.assert_awaited_once_with("tg_11", expiry, 3)
+        with closing(sqlite3.connect(self.path)) as db:
+            self.assertEqual(db.execute("SELECT tariff,devices,unixepoch(expires_at) FROM subscriptions").fetchone(),
+                             ("Старт", 3, expiry))
+
     async def test_owner_right_and_refund_are_atomic_and_independent(self):
         self.add_trial(11)
         self.add_paid()

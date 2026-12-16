@@ -7,7 +7,7 @@ import aiosqlite
 from h1_client import H1APIError, get_client_replica, get_replica_nodes, update_client_expiry
 from lte import one
 from platega_client import PlategaAPIError
-from tariffs import TARIFFS
+from tariffs import TARIFFS, matches_upgrade_order
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS payment_refund_observations (
@@ -184,6 +184,102 @@ async def refund_users(path):
             WHERE r.status='full'
         """) as cursor:
             return [user_id for (user_id,) in await cursor.fetchall()]
+
+
+async def adjust_latest_refunded_change(path, user_id, *, now):
+    """Undo a final renewal or upgrade when the surviving paid state is provable."""
+    async with aiosqlite.connect(path) as db:
+        await db.execute("BEGIN IMMEDIATE")
+        current = await one(db, """
+            SELECT s.vpn_client_id,s.tariff,s.devices,
+                   COALESCE(unixepoch(s.expires_at), CAST(s.expires_at AS INTEGER))
+            FROM subscriptions s JOIN managed_vpn_profiles v USING(user_id)
+            WHERE s.user_id=? AND s.status='active' AND s.vpn_client_id=v.uuid AND v.state='live'
+              AND NOT EXISTS (SELECT 1 FROM service_entitlements e WHERE e.user_id=s.user_id)
+              AND NOT EXISTS (SELECT 1 FROM payments p WHERE p.user_id=s.user_id
+                              AND p.status IN ('pending','confirmed','processing'))
+              AND NOT EXISTS (SELECT 1 FROM referrals r WHERE r.inviter_id=s.user_id
+                              AND r.state IN ('pending','rewarded'))
+        """, (user_id,))
+        if not current:
+            return False
+        async with db.execute("""
+            SELECT p.transaction_id,p.kind,p.tariff,p.devices,p.days,p.amount,i.updated_at,
+                   EXISTS(SELECT 1 FROM payment_refund_observations f
+                          WHERE f.transaction_id=p.transaction_id AND f.status='full')
+            FROM payments p JOIN payment_issuance i ON i.payment_id=p.transaction_id AND i.user_id=p.user_id
+            WHERE p.user_id=? AND p.status='issued' AND i.status='completed'
+            ORDER BY i.updated_at DESC,p.transaction_id DESC
+        """, (user_id,)) as cursor:
+            history = await cursor.fetchall()
+        if (len(history) < 2 or not history[0][-1] or any(p[-1] for p in history[1:])
+                or history[0][6] <= history[1][6] or not any(p[1] == "subscription" for p in history[1:])):
+            return False
+        payment_id, kind, tariff, devices, days, amount, _, _ = history[0]
+        last_id, last_kind, last_tariff, last_devices, *_ = history[1]
+        uuid, current_tariff, current_devices, current_expiry = current
+        if (tariff, devices) != (current_tariff, current_devices) or current_expiry <= now:
+            return False
+        operation = f"refund:{payment_id}"
+        if await one(db, """
+            SELECT 1 FROM subscription_expiry_targets WHERE user_id=? AND applied=0 AND operation_id!=?
+        """, (user_id, operation)) or await one(db, """
+            SELECT 1 FROM payment_refund_revocations WHERE transaction_id=?
+        """, (payment_id,)):
+            return False
+        target = current_expiry
+        if kind == "upgrade":
+            plans = {plan["name"]: plan for plan in TARIFFS.values()}
+            if not (last_tariff in plans and tariff in plans
+                    and last_devices == plans[last_tariff]["devices"]
+                    and devices == plans[tariff]["devices"]
+                    and matches_upgrade_order(plans[last_tariff], plans[tariff], amount)):
+                return False
+        elif kind == last_kind == "subscription" and last_tariff == tariff and last_devices == devices:
+            before = await one(db, """
+                SELECT expires_at FROM subscription_expiry_targets WHERE operation_id=? AND applied=1
+            """, (f"payment:{last_id}",))
+            after = await one(db, """
+                SELECT expires_at FROM subscription_expiry_targets WHERE operation_id=? AND applied=1
+            """, (f"payment:{payment_id}",))
+            if not before or after != (current_expiry,) or current_expiry - before[0] != days * 86400:
+                return False
+            target = before[0]
+        else:
+            return False
+        await db.execute("INSERT OR IGNORE INTO subscription_expiry_targets VALUES (?,?,?,0)",
+                         (operation, user_id, target))
+        if await one(db, "SELECT expires_at FROM subscription_expiry_targets WHERE operation_id=?", (operation,)) != (target,):
+            return False
+        await db.commit()
+
+    nodes = await get_replica_nodes()
+    if len(nodes) != 5:
+        raise H1APIError("Федерация H1 не подтвердила полный список реплик")
+    name = f"tg_{user_id}"
+    profiles = [await get_client_replica(name, node, strict=True) for node in (None, *nodes)]
+    if any(not p or p.get("uuid") != uuid for p in profiles):
+        raise H1APIError("Реплики H1 не подтвердили принадлежность профиля для перерасчёта")
+    if str(profiles[0].get("expires_at")) != str(target) or str(profiles[0].get("device_limit")) != str(last_devices):
+        await update_client_expiry(name, target, last_devices)
+    for node in (None, *nodes):
+        profile = await get_client_replica(name, node, strict=True)
+        if (not profile or profile.get("uuid") != uuid or str(profile.get("expires_at")) != str(target)
+                or str(profile.get("device_limit")) != str(last_devices)):
+            raise H1APIError("Реплика H1 ещё не подтвердила перерасчёт")
+    async with aiosqlite.connect(path) as db:
+        await db.execute("BEGIN IMMEDIATE")
+        row = await db.execute("""
+            UPDATE subscriptions SET tariff=?,devices=?,expires_at=datetime(?, 'unixepoch')
+            WHERE user_id=? AND vpn_client_id=? AND tariff=? AND devices=?
+                AND COALESCE(unixepoch(expires_at), CAST(expires_at AS INTEGER))=?
+        """, (last_tariff, last_devices, target, user_id, uuid, tariff, devices, current_expiry))
+        if not row.rowcount:
+            raise H1APIError("Подписка изменилась во время перерасчёта")
+        await db.execute("INSERT OR IGNORE INTO payment_refund_revocations VALUES (?,?,?)", (payment_id, user_id, now))
+        await db.execute("UPDATE subscription_expiry_targets SET applied=1 WHERE operation_id=?", (operation,))
+        await db.commit()
+    return True
 
 
 async def send_notifications(path, bot, admin):
