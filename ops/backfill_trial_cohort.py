@@ -39,11 +39,12 @@ def backfill(path: Path, *, owner: int, cutoff: int, now: int, expected: int | N
         if db.execute("SELECT 1 FROM trial_campaign WHERE singleton=1").fetchone() is None:
             raise ValueError("No existing frozen campaign")
         params = {"owner": owner, "cutoff": cutoff, "now": now}
-        count, = db.execute(f"SELECT COUNT(*) FROM ({CANDIDATES})", params).fetchone()
+        rows = db.execute(CANDIDATES, params).fetchall()
+        count = len(rows)
         if expected is not None:
             if count != expected:
                 raise ValueError(f"Expected {expected} candidates, found {count}; no changes")
-            inserted = db.execute("INSERT INTO trial_campaign_members(user_id) " + CANDIDATES, params)
+            inserted = db.executemany("INSERT INTO trial_campaign_members(user_id) VALUES (?)", rows)
             if inserted.rowcount != count:
                 raise RuntimeError("Campaign insertion count changed")
         return count
