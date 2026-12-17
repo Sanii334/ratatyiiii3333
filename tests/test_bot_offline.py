@@ -171,6 +171,21 @@ class OfflineBotTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["subscription_url"], replacement["subscription_url"])
         self.assertEqual((await database.get_subscription(42))["vpn_client_id"], replacement["uuid"])
 
+    async def test_trial_retries_if_telegram_progress_message_fails(self):
+        message = SimpleNamespace(
+            from_user=SimpleNamespace(id=42, username=None),
+            answer=AsyncMock(side_effect=[RuntimeError("temporary Telegram failure"), None]),
+        )
+        await bot.trial_period(message)
+        self.h1.assert_not_awaited()
+        self.assertIsNone(await database.get_subscription(42))
+
+        message.answer.side_effect = None
+        await bot.trial_period(message)
+        self.h1.assert_awaited_once_with(user_id=42, days=3, device_limit=3)
+        trial = await database.get_subscription(42)
+        self.assertEqual(trial["tariff"], bot.TRIAL_TARIFF)
+
     async def test_trial_is_created_once_and_paid_purchase_reuses_client(self):
         message = SimpleNamespace(from_user=SimpleNamespace(id=42, username=None), answer=AsyncMock())
         await bot.trial_period(message)
