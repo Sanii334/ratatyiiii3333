@@ -45,3 +45,19 @@ revision while retaining current data, if compatible. Restore data only if
 needed and authorised; rehearse with an isolated copy and ensure one writer
 before replacing a production database. Never restore an older snapshot over a
 running service or discard payments recorded after the snapshot.
+
+
+## One-time enrollment repair
+
+Dry-run `python -m ops.backfill_trial_cohort SNAPSHOT --cutoff UTC_EPOCH --owner-id ADMIN_ID`
+on a verified private snapshot. It reports only a count. Never reset the existing
+campaign or alter active subscriptions to compensate for a cohort issue.
+
+When using the deploy dashboard, set the approved fixed UTC epoch
+`TRIAL_COHORT_RELAUNCH_CUTOFF` and `TRIAL_COHORT_RELAUNCH_EXPECTED` together, with
+the existing `LTE_ADMIN_CHAT_ID`, persistent SQLite path and campaign flag.
+With the cutoff unset the boot path does nothing. With it set, a matched
+positive count triggers a new integrity-checked SQLite snapshot before the
+atomic backfill. If the count changes or the snapshot fails, the bot starts
+without changing enrollment. Remove the two opt-in variables after verification.
+This operation does not alter subscriptions, LTE limits, or advertising consent.

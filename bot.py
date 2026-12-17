@@ -31,6 +31,7 @@ from h1_client import (
     get_inbounds, update_client_device_limit, update_client_expiry
 )
 from platega_client import MERCHANT_ID, PlategaAPIError, create_payment, get_transaction, is_configured as platega_is_configured
+from ops.backfill_trial_cohort import run_configured as run_trial_backfill
 from ops.sqlite_backup import backup_daily
 from ops.cleanup_audit import classify
 from ops.health import serve_health
@@ -902,6 +903,13 @@ async def main():
         raise RuntimeError("Не задан BOT_TOKEN. Добавь токен в переменные окружения Bothost.")
     await init_db()
     await check_h1_on_startup()
+    if TRIAL_CAMPAIGN_ENABLED and CONFIGURED_DB_PATH:
+        try:
+            added = await asyncio.to_thread(run_trial_backfill, Path(CONFIGURED_DB_PATH), now=int(time()))
+            if added:
+                logger.info("Добавлено пропущенных участников повторного триала: %d", added)
+        except Exception as exc:
+            logger.warning("Дополнение списка повторного триала не применено: %s", type(exc).__name__)
     bot = Bot(token=BOT_TOKEN)
     monitors = [asyncio.create_task(payment_monitor(bot)), asyncio.create_task(subscription_monitor(bot))]
     refund_admin = os.getenv("LTE_ADMIN_CHAT_ID", "").strip()
