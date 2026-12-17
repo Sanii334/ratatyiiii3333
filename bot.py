@@ -521,12 +521,11 @@ async def activate_trial(message: Message, *, user=None):
             await message.answer("Ты уже использовал бесплатный пробный период. Больше он не доступен.", reply_markup=main_keyboard)
             return
         
-        await message.answer("⏳ Активируем твой бесплатный пробный период на 3 дня...")
-        
         try:
+            await message.answer("⏳ Активируем твой бесплатный пробный период на 3 дня...")
             client = await create_vpn_client(user_id=user_id, days=3, device_limit=3)
         except Exception:
-            await cancel_trial_claim(user_id) # Откатываем, если H1 упал
+            await cancel_trial_claim(user_id)
             raise
         
         subscription_key = client.get("subscription_url") or client.get("sub_url")

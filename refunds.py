@@ -299,15 +299,16 @@ async def send_notifications(path, bot, admin):
                 try:
                     await bot.send_message(admin, f"Platega подтвердил статус «{names[status]}». Проверьте права по платежу в кабинете.")
                 except TelegramForbiddenError:
+                    # Terminal delivery outcome, as for blocked user notifications.
+                    # Leaving it pending would starve newer entries in the bounded queue.
                     pass
                 except Exception:
                     continue
-                else:
-                    await db.execute("""
-                        UPDATE payment_refund_observations SET admin_notified=1
-                        WHERE transaction_id=? AND status=? AND amount_kopecks=?
-                    """, (payment_id, status, amount))
-                    await db.commit()
+                await db.execute("""
+                    UPDATE payment_refund_observations SET admin_notified=1
+                    WHERE transaction_id=? AND status=? AND amount_kopecks=?
+                """, (payment_id, status, amount))
+                await db.commit()
             if status == "full" and not user_sent:
                 try:
                     await bot.send_message(user, "Platega подтвердил полный возврат по оплате Воздух VPN.")

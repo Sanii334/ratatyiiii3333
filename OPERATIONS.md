@@ -23,3 +23,25 @@ H1 может подставить `{bs}` в описании подписки �
 Режим `production` читает действующие подписки из SQLite и записывает только индивидуальный `bs_limit_gb` на основной и обслуживающей панелях. Запись подтверждается обеими панелями. Пропущенная запись повторяется с той же квотой после временного сбоя. Заполните `LTE_REPLICA_API_URL` и `LTE_REPLICA_API_TOKEN` в закрытом окружении. `LTE_MAX_OVERSHOOT_BYTES_PER_PROFILE` должен покрывать подтверждённую верхнюю границу перерасхода на клиента, включая параллельные подключения на максимальной скорости. Превышение этой границы приостанавливает новые начисления. Устанавливайте `LTE_PRODUCTION_VERIFIED=1` только после подтверждения бюджета с учётом потребления вне учтённых профилей и разрешения владельца.
 
 До production подтвердите точный остаток и отсечку у провайдера, затем проверьте одноразовый профиль до и после исчерпания LTE. Убедитесь, что пять обычных локаций доступны через ту же ссылку, а в ответах H1 обычный лимит, UUID и срок подписки сохранились. Сделайте свежий снимок рабочей SQLite, проверьте миграцию на его копии и получите согласие владельца на массовое начисление.
+
+## SQLite restore drill
+
+Do not stop the production bot. Take a consistent snapshot using SQLite online
+backup and a new destination path on the host, not a raw copy of the live
+`vozduh.db` file:
+
+    python -m ops.sqlite_backup path/to/vozduh.db path/to/backups/pre-release.db
+
+Keep a securely stored copy outside the host. On a private machine, run this
+against the **snapshot**, not the live database:
+
+    python -m ops.verify_restore path/to/pre-release.db --drill
+
+The command creates a private temporary SQLite restore, checks integrity,
+foreign keys, schema and contents, and removes the test copy. It does not start
+the bot, call provider APIs, or print rows. Keep backup files out of Git.
+For a deployment rollback, prefer reverting the code to the last verified
+revision while retaining current data, if compatible. Restore data only if
+needed and authorised; rehearse with an isolated copy and ensure one writer
+before replacing a production database. Never restore an older snapshot over a
+running service or discard payments recorded after the snapshot.

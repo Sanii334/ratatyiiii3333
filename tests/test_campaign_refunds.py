@@ -5,7 +5,10 @@ import unittest
 from contextlib import closing
 from pathlib import Path
 from time import time
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, Mock, patch
+
+from aiogram.exceptions import TelegramForbiddenError
+from aiogram.methods import SendMessage
 
 import database
 import lte
@@ -147,6 +150,38 @@ class CampaignAndRefunds(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(db.execute("SELECT COUNT(*) FROM payment_refund_observations").fetchone(), (3,))
             self.assertEqual(db.execute("SELECT status FROM payments").fetchone(), ("issued",))
         self.assertEqual(await refunds.due_payments(self.path, now=self.now + 70, interval=60), [])
+
+    async def test_blocked_refund_admin_notification_is_not_retried(self):
+        self.add_paid()
+        pending, = await refunds.due_payments(self.path, now=self.now, interval=60)
+        await refunds.record_observation(self.path, pending, self.refund("CHARGEBACKED"), now=self.now)
+        bot = Mock()
+        bot.send_message = AsyncMock(side_effect=[
+            TelegramForbiddenError(method=SendMessage(chat_id=99, text="fixture"), message="blocked"),
+            None,
+        ])
+        await refunds.send_notifications(self.path, bot, 99)
+        await refunds.send_notifications(self.path, bot, 99)
+        self.assertEqual([call.args[0] for call in bot.send_message.await_args_list], [99, 11])
+        with closing(sqlite3.connect(self.path)) as db:
+            self.assertEqual(db.execute(
+                "SELECT admin_notified, user_notified FROM payment_refund_observations"
+            ).fetchone(), (1, 1))
+
+    async def test_transient_refund_admin_notification_is_retried(self):
+        self.add_paid()
+        pending, = await refunds.due_payments(self.path, now=self.now, interval=60)
+        await refunds.record_observation(self.path, pending, self.refund("CHARGEBACKED"), now=self.now)
+        bot = Mock()
+        bot.send_message = AsyncMock(side_effect=[TimeoutError(), None, None])
+        await refunds.send_notifications(self.path, bot, 99)
+        with closing(sqlite3.connect(self.path)) as db:
+            self.assertEqual(db.execute(
+                "SELECT admin_notified, user_notified FROM payment_refund_observations"
+            ).fetchone(), (0, 0))
+        await refunds.send_notifications(self.path, bot, 99)
+        await refunds.send_notifications(self.path, bot, 99)
+        self.assertEqual([call.args[0] for call in bot.send_message.await_args_list], [99, 99, 11])
 
     async def test_full_refund_expires_only_verified_profile_and_keeps_history(self):
         self.add_trial(11)
