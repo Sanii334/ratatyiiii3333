@@ -18,6 +18,13 @@ class ProvisioningUnavailable(RuntimeError):
     """The caller should not expose a link or mark a paid order issued."""
 
 
+def deployment_id(config) -> str:
+    return sha256(json.dumps(
+        [config.panel_url, config.subscription_base_url, sorted(config.inbound_ids)],
+        separators=(",", ":"),
+    ).encode()).hexdigest()
+
+
 def _checked_url(link: str) -> str:
     if not isinstance(link, str) or not link or any(
         char.isspace() or ord(char) < 32 or char == "\\" for char in link
@@ -37,7 +44,7 @@ def _checked_url(link: str) -> str:
 
 async def provision_subscription(
     path: Path, client: XUIClient, *, user_id: int, operation_id: str,
-    expires_at: int, ip_limit: int,
+    expires_at: int, ip_limit: int, readiness,
 ) -> str:
     """Return the link only after durable completion and exact panel readback.
 
@@ -50,12 +57,11 @@ async def provision_subscription(
     required = tuple(client.config.inbound_ids)
     if not required or len(set(required)) != len(required):
         raise ProvisioningUnavailable("Required panel inbounds are not configured")
-    deployment_id = sha256(json.dumps(
-        [client.config.panel_url, sorted(required)], separators=(",", ":"),
-    ).encode()).hexdigest()
+    if not callable(readiness):
+        raise ProvisioningUnavailable("A subscription verifier is required")
     op = await prepare_operation(
         path, user_id, operation_id, XUIIdentity.generate, expires_at=expires_at, ip_limit=ip_limit,
-        deployment_id=deployment_id,
+        deployment_id=deployment_id(client.config),
     )
     identity = XUIIdentity(email=op.email, client_id=op.client_id, subscription_id=op.subscription_id)
     if not op.completed:
@@ -70,6 +76,8 @@ async def provision_subscription(
     ):
         raise ProvisioningUnavailable("Panel has not confirmed the requested entitlement")
     link = _checked_url(client.subscription_url(identity))
+    if not await readiness(identity, state):
+        raise ProvisioningUnavailable("The subscription payload has not been verified")
     if not op.completed:
         await finish_operation(path, op)
     return link

@@ -320,12 +320,25 @@ async def save_subscription(
     vpn_key,
     expires_at=None,
     created_by_bot=False,
+    finalize_trial=False,
 ):
     expiry = expires_at or (
         utcnow() + timedelta(days=days)
     ).isoformat()
 
     async with aiosqlite.connect(DB_NAME) as db:
+        if finalize_trial:
+            await db.execute("BEGIN IMMEDIATE")
+            claim = await db.execute(
+                "UPDATE trial_claims SET status='claimed', claimed_at=? "
+                "WHERE user_id=? AND status='processing'", (utcnow().isoformat(), user_id),
+            )
+            if claim.rowcount != 1:
+                raise RuntimeError("Пробный период не был зарезервирован")
+            await db.execute(
+                "UPDATE subscription_expiry_targets SET applied=1 WHERE user_id=? AND operation_id=?",
+                (user_id, f"trial:{user_id}"),
+            )
         await db.execute("""
             INSERT INTO subscriptions (
                 user_id,

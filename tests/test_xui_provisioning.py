@@ -20,11 +20,13 @@ class FirstIssuanceTests(unittest.IsolatedAsyncioTestCase):
             expires_at=self.expiry, ip_limit=3, enabled=True, inbound_ids=self.inbounds,
         )
         self.panel = SimpleNamespace(
-            config=SimpleNamespace(inbound_ids=self.inbounds, panel_url="https://panel.test"),
+            config=SimpleNamespace(inbound_ids=self.inbounds, panel_url="https://panel.test",
+                                   subscription_base_url="https://subs.example.invalid/s"),
             ensure=AsyncMock(),
             read=AsyncMock(return_value=self.target),
             subscription_url=lambda identity: "https://subs.example.invalid/s/" + identity.subscription_id,
         )
+        self.readiness = AsyncMock(return_value=True)
 
     async def asyncSetUp(self):
         with sqlite3.connect(self.path) as db:
@@ -35,7 +37,18 @@ class FirstIssuanceTests(unittest.IsolatedAsyncioTestCase):
         return await provision_subscription(
             self.path, self.panel, user_id=42, operation_id=operation_id,
             expires_at=self.expiry if expires_at is None else expires_at, ip_limit=ip_limit,
+            readiness=self.readiness,
         )
+
+    async def test_central_readback_alone_cannot_complete_issuance(self):
+        self.readiness.return_value = False
+        with self.assertRaises(ProvisioningUnavailable):
+            await self.issue()
+        with sqlite3.connect(self.path) as db:
+            self.assertEqual(db.execute("SELECT completed FROM xui_entitlement_operations").fetchone(), (0,))
+        self.readiness.return_value = True
+        await self.issue()
+        self.assertEqual(self.panel.ensure.await_args_list[0], self.panel.ensure.await_args_list[1])
 
     async def test_ambiguous_write_retries_with_same_durable_identity_and_absolute_expiry(self):
         self.panel.ensure.side_effect = [TimeoutError(), None]
