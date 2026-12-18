@@ -212,11 +212,11 @@ async def register_referral(friend_id, inviter_id):
             SELECT ?, ? WHERE EXISTS (
                 SELECT 1 FROM subscriptions WHERE user_id = ? AND status = 'active'
                 AND julianday(expires_at) > julianday('now')
-                AND tariff IN ('Старт', 'Комфорт', 'Максимум', 'Семейный')
+                AND tariff IN ('Старт', 'Комфорт', 'Премиум', 'Максимум', 'Семейный')
             ) AND NOT EXISTS (
                 SELECT 1 FROM payments WHERE user_id = ? AND status = 'issued' AND kind = 'subscription'
             ) AND NOT EXISTS (
-                SELECT 1 FROM subscriptions WHERE user_id = ? AND tariff IN ('Старт', 'Комфорт', 'Максимум', 'Семейный')
+                SELECT 1 FROM subscriptions WHERE user_id = ? AND tariff IN ('Старт', 'Комфорт', 'Премиум', 'Максимум', 'Семейный')
             )
         """, (friend_id, inviter_id, inviter_id, friend_id, friend_id))
         await db.commit()
@@ -291,7 +291,7 @@ async def due_notices():
                          ELSE 'ending' END AS kind
                 FROM subscriptions
                 WHERE status = 'active' AND julianday(expires_at) <= julianday('now', '+3 days')
-                  AND (tariff IN ('Старт', 'Комфорт', 'Максимум', 'Семейный')
+                  AND (tariff IN ('Старт', 'Комфорт', 'Премиум', 'Максимум', 'Семейный')
                        OR julianday(expires_at) <= julianday('now'))
             )
             SELECT user_id, expires_at, kind FROM due
@@ -537,7 +537,7 @@ async def confirm_payment(transaction_id):
             SELECT p.user_id, p.transaction_id, EXISTS (
                 SELECT 1 FROM subscriptions s WHERE s.user_id = r.inviter_id
                 AND s.status = 'active' AND julianday(s.expires_at) > julianday(?)
-                AND s.tariff IN ('Старт', 'Комфорт', 'Максимум', 'Семейный')
+                AND s.tariff IN ('Старт', 'Комфорт', 'Премиум', 'Максимум', 'Семейный')
             ) FROM payments p JOIN referrals r ON r.friend_id = p.user_id
             WHERE p.transaction_id = ? AND p.kind = 'subscription' AND r.state = 'invited'
             AND NOT EXISTS (
@@ -545,7 +545,7 @@ async def confirm_payment(transaction_id):
                 AND past.kind = 'subscription' AND past.status = 'issued'
             ) AND NOT EXISTS (
                 SELECT 1 FROM subscriptions s WHERE s.user_id = p.user_id
-                AND s.tariff IN ('Старт', 'Комфорт', 'Максимум', 'Семейный')
+                AND s.tariff IN ('Старт', 'Комфорт', 'Премиум', 'Максимум', 'Семейный')
             )
         """, (now, transaction_id))
         await db.execute(

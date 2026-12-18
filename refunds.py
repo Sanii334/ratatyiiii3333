@@ -7,7 +7,7 @@ import aiosqlite
 from h1_client import H1APIError, get_client_replica, get_replica_nodes, update_client_expiry
 from lte import one
 from platega_client import PlategaAPIError
-from tariffs import TARIFFS, matches_upgrade_order
+from tariffs import matches_upgrade_order, paid_tariff
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS payment_refund_observations (
@@ -164,7 +164,7 @@ async def revoke_if_no_rights_remain(path, user_id, *, now):
         transaction_id, = payment
         operation = f"refund:{transaction_id}"
         row = await one(db, """
-            SELECT s.vpn_client_id, s.tariff FROM subscriptions s
+            SELECT s.vpn_client_id, s.tariff, s.devices FROM subscriptions s
             JOIN managed_vpn_profiles v ON v.user_id = s.user_id AND v.uuid = s.vpn_client_id
             WHERE s.user_id = ? AND s.status = 'active' AND v.state = 'live'
               AND NOT EXISTS (SELECT 1 FROM payment_refund_revocations x WHERE x.transaction_id=?)
@@ -187,7 +187,7 @@ async def revoke_if_no_rights_remain(path, user_id, *, now):
               AND NOT EXISTS (SELECT 1 FROM subscription_expiry_targets t WHERE t.user_id=s.user_id
                               AND t.applied=0 AND t.operation_id!=?)
         """, (user_id, transaction_id, now, now, now, operation))
-        if not row or row[1] not in {tariff["name"] for tariff in TARIFFS.values()}:
+        if not row or not paid_tariff(row[1], row[2]):
             return False
         uuid = row[0]
         await db.execute("INSERT OR IGNORE INTO subscription_expiry_targets VALUES (?, ?, ?, 0)",
@@ -263,7 +263,10 @@ async def adjust_latest_refunded_change(path, user_id, *, now):
         payment_id, kind, tariff, devices, days, amount, _, _ = history[0]
         last_id, last_kind, last_tariff, last_devices, *_ = history[1]
         uuid, current_tariff, current_devices, current_expiry = current
-        if (tariff, devices) != (current_tariff, current_devices) or current_expiry <= now:
+        current_plan = paid_tariff(current_tariff, current_devices)
+        paid_plan = paid_tariff(tariff, devices)
+        previous_plan = paid_tariff(last_tariff, last_devices)
+        if not current_plan or current_plan != paid_plan or current_expiry <= now:
             return False
         operation = f"refund:{payment_id}"
         if await one(db, """
@@ -274,13 +277,9 @@ async def adjust_latest_refunded_change(path, user_id, *, now):
             return False
         target = current_expiry
         if kind == "upgrade":
-            plans = {plan["name"]: plan for plan in TARIFFS.values()}
-            if not (last_tariff in plans and tariff in plans
-                    and last_devices == plans[last_tariff]["devices"]
-                    and devices == plans[tariff]["devices"]
-                    and matches_upgrade_order(plans[last_tariff], plans[tariff], amount)):
+            if not previous_plan or not matches_upgrade_order(previous_plan, paid_plan, amount):
                 return False
-        elif kind == last_kind == "subscription" and last_tariff == tariff and last_devices == devices:
+        elif kind == last_kind == "subscription" and previous_plan == paid_plan:
             before = await one(db, """
                 SELECT expires_at FROM subscription_expiry_targets WHERE operation_id=? AND applied=1
             """, (f"payment:{last_id}",))
@@ -318,7 +317,7 @@ async def adjust_latest_refunded_change(path, user_id, *, now):
             UPDATE subscriptions SET tariff=?,devices=?,expires_at=datetime(?, 'unixepoch')
             WHERE user_id=? AND vpn_client_id=? AND tariff=? AND devices=?
                 AND COALESCE(unixepoch(expires_at), CAST(expires_at AS INTEGER))=?
-        """, (last_tariff, last_devices, target, user_id, uuid, tariff, devices, current_expiry))
+        """, (last_tariff, last_devices, target, user_id, uuid, current_tariff, current_devices, current_expiry))
         if not row.rowcount:
             raise H1APIError("Подписка изменилась во время перерасчёта")
         await db.execute("INSERT OR IGNORE INTO payment_refund_revocations VALUES (?,?,?)", (payment_id, user_id, now))

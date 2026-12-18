@@ -3,6 +3,7 @@
 import sqlite3
 import tempfile
 import unittest
+from contextlib import closing
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -29,7 +30,7 @@ class FirstIssuanceTests(unittest.IsolatedAsyncioTestCase):
         self.readiness = AsyncMock(return_value=True)
 
     async def asyncSetUp(self):
-        with sqlite3.connect(self.path) as db:
+        with closing(sqlite3.connect(self.path)) as db, db:
             db.execute("CREATE TABLE subscriptions(user_id INTEGER PRIMARY KEY, vpn_client_id TEXT)")
         await init_xui_store(self.path)
 
@@ -44,7 +45,7 @@ class FirstIssuanceTests(unittest.IsolatedAsyncioTestCase):
         self.readiness.return_value = False
         with self.assertRaises(ProvisioningUnavailable):
             await self.issue()
-        with sqlite3.connect(self.path) as db:
+        with closing(sqlite3.connect(self.path)) as db:
             self.assertEqual(db.execute("SELECT completed FROM xui_entitlement_operations").fetchone(), (0,))
         self.readiness.return_value = True
         await self.issue()
@@ -97,12 +98,12 @@ class FirstIssuanceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.panel.ensure.await_count, 3)
 
     async def test_legacy_remote_profile_is_never_adopted_or_mutated(self):
-        with sqlite3.connect(self.path) as db:
+        with closing(sqlite3.connect(self.path)) as db, db:
             db.execute("INSERT INTO subscriptions VALUES (42, 'old-h1-uuid')")
         with self.assertRaises(ProvisioningConflict):
             await self.issue()
         self.panel.ensure.assert_not_awaited()
         self.panel.read.assert_not_awaited()
-        with sqlite3.connect(self.path) as db:
+        with closing(sqlite3.connect(self.path)) as db:
             self.assertEqual(db.execute("SELECT vpn_client_id FROM subscriptions").fetchone(), ("old-h1-uuid",))
             self.assertEqual(db.execute("SELECT count(*) FROM xui_entitlement_bindings").fetchone(), (0,))

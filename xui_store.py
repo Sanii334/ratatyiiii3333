@@ -65,8 +65,8 @@ async def _one(db, sql, args=()):
 async def prepare_operation(
     path: str | Path, user_id: int, operation_id: str,
     identity_factory: Callable[[], Identity], *, expires_at: int, ip_limit: int,
-    deployment_id: str, action: str = "ensure",
-) -> PreparedOperation:
+    deployment_id: str, action: str = "ensure", existing_only: bool = False,
+) -> PreparedOperation | None:
     if (type(user_id) is not int or user_id <= 0 or not operation_id
             or len(operation_id) > 160 or type(expires_at) is not int or expires_at <= 0
             or type(ip_limit) is not int or ip_limit not in (3, 5, 7, 10)
@@ -94,6 +94,8 @@ async def prepare_operation(
                 raise ProvisioningConflict("Операция привязана к другому профилю или действию")
             return PreparedOperation(user_id, operation_id, *binding,
                                      saved_exp, saved_ip, bool(completed), saved_action, deployment_id)
+        if existing_only:
+            return None
         if await _one(db, """
             SELECT 1 FROM xui_entitlement_operations WHERE user_id=? AND completed=0
         """, (user_id,)):

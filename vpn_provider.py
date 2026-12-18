@@ -131,7 +131,7 @@ class ProviderRouter:
             identity = XUIIdentity(*binding[:3])
             return identity.client_id, link
 
-    async def update(self, user_id, subscription, operation_id, expires_at, devices):
+    async def update(self, user_id, subscription, operation_id, expires_at, devices, *, already_applied_only=False):
         deployment = self._deployment()
         binding = await self.binding(user_id)
         if not binding or binding[1] != subscription.get("vpn_client_id") or binding[3] != deployment:
@@ -139,10 +139,12 @@ class ProviderRouter:
         identity = XUIIdentity(*binding[:3])
         op = await prepare_operation(self.path, user_id, operation_id, lambda: identity,
                                      expires_at=expires_at, ip_limit=devices,
-                                     deployment_id=deployment, action="update")
+                                     deployment_id=deployment, action="update", existing_only=already_applied_only)
+        if op is None or (already_applied_only and (op.expires_at, op.ip_limit) != (expires_at, devices)):
+            raise ProvisioningUnavailable("Cannot confirm a previously attempted 3x-ui update")
         async with aiohttp.ClientSession() as session:
             client = XUIClient(self.config, session)
-            state = await (client.read(identity) if op.completed else
+            state = await (client.read(identity) if op.completed or already_applied_only else
                            client.update(identity, op.expires_at, op.ip_limit))
             if state is None or not state.enabled or (state.expires_at, state.ip_limit) != (op.expires_at, op.ip_limit):
                 raise ProvisioningUnavailable("Cannot confirm 3x-ui state")

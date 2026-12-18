@@ -10,6 +10,7 @@ import sqlite3
 import tempfile
 import time
 import unittest
+from contextlib import closing
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
@@ -181,7 +182,7 @@ class PilotBotSmoke(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(saved["vpn_client_id"], self.record["uuid"])
         for absent in ("LTE", "Польш", "Швеци"):
             self.assertNotIn(absent, text + again + account)
-        with sqlite3.connect(self.path) as db:
+        with closing(sqlite3.connect(self.path)) as db:
             self.assertEqual(db.execute("SELECT status FROM trial_claims").fetchall(), [("claimed",)])
             self.assertEqual(db.execute("SELECT completed FROM xui_entitlement_operations").fetchall(), [(1,)])
 

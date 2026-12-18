@@ -5,7 +5,7 @@ import math
 import re
 from collections import OrderedDict
 from contextlib import AsyncExitStack
-from tariffs import SUBSCRIPTION_DAYS, TARIFFS, matches_upgrade_order, upgrade_price
+from tariffs import SUBSCRIPTION_DAYS, TARIFFS, matches_upgrade_order, paid_tariff, upgrade_price
 from decimal import Decimal, InvalidOperation
 from datetime import datetime, timezone
 from pathlib import Path
@@ -158,7 +158,7 @@ def days_remaining(subscription):
 
 def paid_active(subscription):
     return bool(subscription and subscription["status"] == "active"
-                and get_tariff_by_name(subscription["tariff"])
+                and paid_tariff(subscription["tariff"], subscription.get("devices"))
                 and expiry_seconds(subscription) > datetime.now(timezone.utc).timestamp())
 
 main_keyboard = ReplyKeyboardMarkup(
@@ -195,12 +195,6 @@ def get_tariffs_keyboard():
 def get_tariff_by_devices(devices: int) -> dict | None:
     for plan in TARIFFS.values():
         if plan["devices"] == devices:
-            return plan
-    return None
-
-def get_tariff_by_name(name: str) -> dict | None:
-    for plan in TARIFFS.values():
-        if plan["name"] == name:
             return plan
     return None
 
@@ -304,26 +298,34 @@ async def process_upgrade_after_verified_payment(*, payment_id: str, user_id: in
     
     try:
         sub = await get_subscription(user_id)
-        if not paid_active(sub) or not sub.get("vpn_client_id"):
+        bound = bool(PROVIDER and await PROVIDER.binding(user_id))
+        if not sub or sub.get("status") != "active" or not sub.get("vpn_client_id"):
             raise H1APIError("Нет активной платной подписки для апгрейда")
-        current = get_tariff_by_name(sub["tariff"])
-        target = get_tariff_by_name(new_tariff)
+        current = paid_tariff(sub["tariff"], sub["devices"])
+        expired = expiry_seconds(sub) <= int(time())
+        if not current or (expired and not bound):
+            raise H1APIError("Нет активной платной подписки для апгрейда")
+        target = paid_tariff(new_tariff, target_devices)
         if not target or target["devices"] != target_devices:
             raise H1APIError("В заказе указан несуществующий тариф")
         if not matches_upgrade_order(current, target, amount):
             raise H1APIError("Заказ апгрейда устарел и требует сверки")
 
         client_name = f"tg_{user_id}"
-        if PROVIDER and await PROVIDER.binding(user_id):
-            await PROVIDER.update(user_id, sub, f"upgrade:{payment_id}", expiry_seconds(sub), target_devices)
+        if bound:
+            if expired:
+                await PROVIDER.update(user_id, sub, f"upgrade:{payment_id}", expiry_seconds(sub), target_devices,
+                                      already_applied_only=True)
+            else:
+                await PROVIDER.update(user_id, sub, f"upgrade:{payment_id}", expiry_seconds(sub), target_devices)
         elif PROVIDER and PROVIDER.config:
             raise RuntimeError("Старый профиль требует ручного переноса")
         else:
             await update_client_device_limit(client_name, target_devices)
         await upgrade_subscription_devices(
-            user_id, new_tariff=new_tariff, new_devices=target_devices, payment_id=payment_id,
+            user_id, new_tariff=target["name"], new_devices=target_devices, payment_id=payment_id,
         )
-        return {"issued": True, "new_tariff": new_tariff, "devices": target_devices}
+        return {"issued": True, "new_tariff": target["name"], "devices": target_devices}
     except Exception as exc:
         await fail_payment_issuance(payment_id, type(exc).__name__)
         raise
@@ -507,6 +509,8 @@ async def buy_vpn(message: Message):
     lines = ["☁️ Тарифы «Воздух VPN»\n"]
     for plan in TARIFFS.values():
         lines.append(f"{plan['name']} — {plan['devices']} устр. — {plan['amount']} ₽ за {SUBSCRIPTION_DAYS} дней")
+    lines.append("\nБезлимитный трафик на пяти обычных локациях. Число устройств указано в условиях тарифа. "
+                 "Технический лимит физических устройств пока не подтверждён.")
     lines.append("\nВыбери тариф для создания платёжной ссылки.")
     await message.answer("\n".join(lines), reply_markup=get_tariffs_keyboard())
 
@@ -572,8 +576,8 @@ async def choose_tariff(callback: CallbackQuery):
         await callback.answer("Не удалось проверить подписку. Попробуй позже.", show_alert=True)
         return
     plan = TARIFFS[callback.data]
-    if paid_active(subscription) and subscription["tariff"] != plan["name"]:
-        await callback.answer("Для продления выбери свой тариф. Лимит устройств меняется в разделе «Моя подписка».", show_alert=True)
+    if paid_active(subscription) and subscription["devices"] != plan["devices"]:
+        await callback.answer("Для продления выбери свой тариф. Повысить тариф можно в разделе «Моя подписка».", show_alert=True)
         return
     
     try:
@@ -637,7 +641,7 @@ async def activate_trial(message: Message, *, user=None):
             
         await save_subscription(user_id=user_id, username=user.username, tariff=TRIAL_TARIFF, devices=3, days=3, vpn_client_id=str(client_id), vpn_key=subscription_key, created_by_bot=bool(client.get("uuid")), expires_at=expiry_iso(target) if target is not None else None, finalize_trial=True)
         
-        network_note = "" if PROVIDER and PROVIDER.config else "\nLTE временно недоступен."
+        network_note = "\nБезлимитный трафик на обычных локациях."
         await message.answer(f"✅ Пробный период активирован на 3 дня!{network_note}\n\n🔑 Ссылка на подключение:\n{subscription_key}\n\nСохрани ссылку, она также доступна в разделе «📱 Моя подписка».", reply_markup=main_keyboard)
     except Exception as exc:
         logger.warning("Ошибка активации триала: %s", type(exc).__name__)
@@ -702,10 +706,11 @@ async def my_subscription(message: Message):
         return
 
     is_current = expiry_seconds(subscription) > datetime.now(timezone.utc).timestamp()
+    plan = paid_tariff(subscription.get("tariff"), subscription.get("devices"))
     details = [
         "📱 Моя подписка", "",
         f"Статус: {'действует' if is_current else 'истекла'}",
-        f"Тариф: {subscription.get('tariff') or 'не указан'}",
+        f"Тариф: {plan['name'] if plan else subscription.get('tariff') or 'не указан'}",
         f"{'Лимит IP (пилот)' if xui_mode else 'Устройства'}: {subscription.get('devices') or 'не указано'}",
         f"Действует до: {expiry_iso(expiry_seconds(subscription))[:10]}"
     ]
@@ -730,7 +735,7 @@ async def my_subscription(message: Message):
             remaining_days = days_remaining(subscription)
             if remaining_days >= 1:
                 buttons = []
-                current_plan = get_tariff_by_name(subscription.get("tariff"))
+                current_plan = paid_tariff(subscription.get("tariff"), current_devices)
                 if current_plan:
                     for plan in TARIFFS.values():
                         if plan["devices"] > current_devices:
@@ -784,7 +789,7 @@ async def handle_upgrade_click(callback: CallbackQuery):
         await callback.answer("Подписка неактивна.", show_alert=True)
         return
     
-    current_plan = get_tariff_by_name(sub.get("tariff"))
+    current_plan = paid_tariff(sub.get("tariff"), sub.get("devices"))
     if not current_plan:
         await callback.answer("Текущий тариф не распознан.", show_alert=True)
         return
@@ -818,10 +823,10 @@ async def handle_upgrade_click(callback: CallbackQuery):
 
     await callback.message.answer(
         f"⬆️ Апгрейд до тарифа «{target_plan['name']}»\n\n"
-        f"Новых устройств: {target_devices}\n"
+        f"Устройств по тарифу: {target_devices}\n"
         f"Оставшийся срок: {remaining_days} дней (сохранится)\n"
         f"К доплате: {price} ₽\n\n"
-        f"Оплати по кнопке ниже. После подтверждения лимит устройств обновится автоматически.",
+        f"Оплати по кнопке ниже. После подтверждения параметры профиля обновятся автоматически.",
         reply_markup=payment_keyboard(info["payment_url"], info["transaction_id"])
     )
     await callback.answer()

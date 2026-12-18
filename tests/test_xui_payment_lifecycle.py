@@ -8,6 +8,8 @@ import sqlite3
 import tempfile
 import time
 import unittest
+from contextlib import closing
+from itertools import combinations
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
@@ -16,7 +18,7 @@ import aiohttp
 import bot
 import database
 import platega_client
-from tariffs import TARIFFS
+from tariffs import TARIFFS, upgrade_price
 from vpn_provider import ProviderRouter
 from xui_client import XUIConfig, XUIError
 from xui_provisioning import ProvisioningUnavailable
@@ -61,6 +63,7 @@ class XuiPaymentLifecycle(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.path = Path(self.enterContext(tempfile.TemporaryDirectory())) / "test.sqlite"
         self.enterContext(patch.object(database, "DB_NAME", str(self.path)))
+        self.enterContext(patch.object(bot, "DB_NAME", str(self.path)))
         self.enterContext(patch.object(database, "CONFIGURED_DB_PATH", ""))
         self.enterContext(patch.object(platega_client, "BASE_URL", self.platega))
         self.enterContext(patch.object(platega_client, "MERCHANT_ID", self.merchant))
@@ -196,11 +199,59 @@ class XuiPaymentLifecycle(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([(write[1] // 1000, write[2]) for write in self.writes],
                          [(initial_expiry, 3), (expiry, 3), (expiry, 5)])
         self.assertEqual(self.merchant_reads, [purchase, renewal, stale_math, upgrade])
-        with sqlite3.connect(self.path) as db:
+        with closing(sqlite3.connect(self.path)) as db:
             self.assertEqual(db.execute("SELECT count(*) FROM xui_entitlement_operations WHERE completed=1").fetchone(),
                              (3,))
             self.assertEqual(db.execute("SELECT count(*) FROM subscription_expiry_targets WHERE applied=0").fetchone(),
                              (0,))
+
+    async def test_all_tariffs_and_upgrade_paths(self):
+        for offset, (source, target) in enumerate(combinations(TARIFFS, 2), start=1):
+            with self.subTest(source=source, target=target):
+                self.account = 100 + offset
+                self.record = None
+                self.writes.clear()
+                start, end = TARIFFS[source], TARIFFS[target]
+                initial = await self.seed_order(source)
+                purchase = await bot.process_payment(initial, self.account)
+                expiry = self.now + 30 * 86400
+                self.assertEqual(self.writes[-1][1:], (expiry * 1000, start["devices"]))
+                self.assertEqual(self.inbound_ids, [1, 2, 3, 4, 5])
+                self.assertEqual(self.record["totalGB"], 0)
+
+                upgrade = await self.seed_order(target, upgrade_amount=upgrade_price(start, end))
+                await bot.process_payment(upgrade, self.account)
+                self.assertEqual(self.writes[-1][1:], (expiry * 1000, end["devices"]))
+                renewal = await self.seed_order(target)
+                result = await bot.process_payment(renewal, self.account)
+                self.assertEqual(result["subscription_url"], purchase["subscription_url"])
+                self.assertEqual(self.writes[-1][1:], ((expiry + 30 * 86400) * 1000, end["devices"]))
+                self.assertEqual((await database.get_payment(renewal))["amount"], end["amount"])
+
+        # Maximum is also sold directly, and Start is renewable before an upgrade.
+        for offset, key in enumerate(("tariff_10", "tariff_3"), start=1):
+            with self.subTest(key=key):
+                self.account = 200 + offset
+                self.record = None
+                self.writes.clear()
+                plan = TARIFFS[key]
+                for months in (1, 2):
+                    transaction = await self.seed_order(key)
+                    await bot.process_payment(transaction, self.account)
+                    self.assertEqual(self.writes[-1][1:],
+                                     ((self.now + months * 30 * 86400) * 1000, plan["devices"]))
+                    self.assertEqual((await database.get_payment(transaction))["amount"], plan["amount"])
+
+    async def test_all_tariff_chargebacks_before_issuance(self):
+        for key in TARIFFS:
+            with self.subTest(key=key):
+                transaction = await self.seed_order(key)
+                self.orders[transaction]["status"] = "CHARGEBACKED"
+                result = await bot.process_payment(transaction, self.account)
+                self.assertEqual(result["status"], "chargebacked")
+                self.assertEqual((await database.get_payment(transaction))["status"], "chargebacked")
+                self.assertIsNone(await database.get_subscription(self.account))
+        self.assertEqual(self.writes, [])
 
     async def test_paid_retry_requires_complete_manifest_then_reuses_saved_identity_and_expiry(self):
         purchase = await self.seed_order()
@@ -246,3 +297,24 @@ class XuiPaymentLifecycle(unittest.IsolatedAsyncioTestCase):
             await bot.process_payment(purchase, self.account)
         self.assertEqual((await database.get_payment(purchase))["status"], "pending")
         self.assertEqual(self.writes, [])
+
+    async def test_expired_upgrade_retry_only_finalizes_already_applied_state(self):
+        purchase = await self.seed_order("tariff_7")
+        await bot.process_payment(purchase, self.account)
+        before = await database.get_subscription(self.account)
+        expires = bot.expiry_seconds(before)
+        self.timeout_after_update = True
+        upgrade = await self.seed_order("tariff_10", days=19, upgrade_amount=50)
+        with self.assertRaises(XUIError):
+            await bot.process_payment(upgrade, self.account)
+        self.assertEqual(self.record["limitIp"], 10)
+        writes = self.writes[:]
+        self.clock.return_value = expires + 1
+        with patch.object(bot, "PROVIDER", self.router()):
+            self.assertTrue((await bot.process_payment(upgrade, self.account))["issued_now"])
+            self.assertFalse((await bot.process_payment(upgrade, self.account))["issued_now"])
+        self.assertEqual(self.writes, writes)
+        after = await database.get_subscription(self.account)
+        self.assertEqual((after["tariff"], after["devices"], bot.expiry_seconds(after),
+                          after["vpn_client_id"], after["vpn_key"]),
+                         ("Максимум", 10, expires, before["vpn_client_id"], before["vpn_key"]))
