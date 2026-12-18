@@ -13,7 +13,7 @@ from lte import one
 from ops.sqlite_backup import backup
 from platega_client import MERCHANT_ID, get_transaction
 from refunds import verified_observation
-from tariffs import TARIFFS
+from tariffs import paid_tariff
 
 OWNER_PROFILE = """
     SELECT user_id, vpn_client_id, tariff, devices,
@@ -34,9 +34,8 @@ async def preserve(path, owner, expected, *, now):
         profile = await one(db, OWNER_PROFILE, (owner,))
         async with db.execute(OWNER_PAYMENTS, (owner,)) as cur:
             payments = await cur.fetchall()
-    tariffs = {t["name"]: t["devices"] for t in TARIFFS.values()}
     if (not profile or not profile["vpn_client_id"] or not profile["expiry"] or profile["expiry"] <= now
-            or tariffs.get(profile["tariff"]) != profile["devices"] or len(payments) != expected):
+            or not paid_tariff(profile["tariff"], profile["devices"]) or len(payments) != expected):
         raise RuntimeError("Профиль или число платежей требуют ручной сверки")
     panel = await get_client(f"tg_{owner}")
     if not panel or panel.get("uuid") != profile["vpn_client_id"]:

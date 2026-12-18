@@ -16,6 +16,12 @@ jobs:
     steps:
       - name: Check readiness over HTTPS
         run: |
-          if [ -z "$SERVICE_HEALTH_URL" ]; then exit 0; fi
-          status=$(curl --proto '=https' --fail --silent --output /dev/null --write-out '%{http_code}' --retry 2 --max-time 15 -- "$SERVICE_HEALTH_URL")
+          if [ -z "$SERVICE_HEALTH_URL" ]; then
+            printf '%s\n' 'Readiness endpoint is not configured.'
+            exit 1
+          fi
+          curl_exit=0
+          status=$(curl --proto '=https' --silent --output /dev/null --write-out '%{http_code}' --retry 2 --max-time 15 -- "$SERVICE_HEALTH_URL") || curl_exit=$?
+          printf 'Readiness probe: HTTP %s, curl exit %s\n' "$status" "$curl_exit"
+          test "$curl_exit" = 0
           test "$status" = 200

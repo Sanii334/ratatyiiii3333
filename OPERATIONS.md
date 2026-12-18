@@ -40,11 +40,22 @@ against the **snapshot**, not the live database:
 The command creates a private temporary SQLite restore, checks integrity,
 foreign keys, schema and contents, and removes the test copy. It does not start
 the bot, call provider APIs, or print rows. Keep backup files out of Git.
+Run `python -m ops.cutover_inventory SNAPSHOT --as-of UTC_ISO` against a
+separate private copy of the snapshot, or before the restore drill. Inventory
+rejects snapshots with SQLite WAL or SHM sidecars. Keep the original snapshot
+for rollback.
 For a deployment rollback, prefer reverting the code to the last verified
 revision while retaining current data, if compatible. Restore data only if
 needed and authorised; rehearse with an isolated copy and ensure one writer
 before replacing a production database. Never restore an older snapshot over a
 running service or discard payments recorded after the snapshot.
+
+On Bothost, preserve the mounted SQLite volume and verify that only one bot
+instance uses the token. Keep checkout closed during rollout. After launching
+the candidate revision, verify the revision, bot polling, Telegram replies
+and the isolated test subscription. On failure, stop the candidate before
+restarting the last verified revision on the same database, subject to schema
+compatibility.
 
 
 ## One-time enrollment repair

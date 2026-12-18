@@ -5,12 +5,14 @@ import math
 import re
 from collections import OrderedDict
 from contextlib import AsyncExitStack
-from tariffs import SUBSCRIPTION_DAYS, TARIFFS, matches_upgrade_order, upgrade_price
+from tariffs import SUBSCRIPTION_DAYS, TARIFFS, matches_upgrade_order, paid_tariff, upgrade_price
 from decimal import Decimal, InvalidOperation
 from datetime import datetime, timezone
 from pathlib import Path
 from time import monotonic, time
 from urllib.parse import urlencode
+
+import aiosqlite
 
 from aiogram import BaseMiddleware, Bot, Dispatcher, F
 from aiogram.exceptions import TelegramForbiddenError
@@ -23,7 +25,7 @@ from database import (
     profile_was_removed,
     save_payment, get_payment, get_pending_payments, update_payment_status, confirm_payment,
     claim_payment_issuance, finish_payment_issuance, fail_payment_issuance,
-    claim_trial, finish_trial_claim, cancel_trial_claim, expiry_target, register_referral, referral_counts,
+    claim_trial, cancel_trial_claim, expiry_target, register_referral, referral_counts,
     pending_referrals, finish_referral, due_notices, record_notice, referral_code, lookup_referral_code
 )
 from h1_client import (
@@ -43,7 +45,11 @@ from lte import (
     subscription_lines as lte_subscription_lines,
 )
 import refunds
+from vpn_provider import ProviderRouter
+from xui_store import init_xui_store
 import trial_campaign
+
+PROVIDER = None  # Configured only after the database is initialized.
 
 BOT_TOKEN = os.getenv("BOT_TOKEN")
 
@@ -103,6 +109,8 @@ async def log_update_error(event):
 
 @dp.message(Command("lte"), F.chat.type == "private")
 async def show_lte_admin_report(message: Message):
+    if PROVIDER and PROVIDER.config:
+        return
     admin = os.getenv("LTE_ADMIN_CHAT_ID", "").strip()
     if message.from_user is None or str(message.from_user.id) != admin or str(message.chat.id) != admin:
         return
@@ -150,7 +158,7 @@ def days_remaining(subscription):
 
 def paid_active(subscription):
     return bool(subscription and subscription["status"] == "active"
-                and get_tariff_by_name(subscription["tariff"])
+                and paid_tariff(subscription["tariff"], subscription.get("devices"))
                 and expiry_seconds(subscription) > datetime.now(timezone.utc).timestamp())
 
 main_keyboard = ReplyKeyboardMarkup(
@@ -190,12 +198,6 @@ def get_tariff_by_devices(devices: int) -> dict | None:
             return plan
     return None
 
-def get_tariff_by_name(name: str) -> dict | None:
-    for plan in TARIFFS.values():
-        if plan["name"] == name:
-            return plan
-    return None
-
 # --- ПЛАТЕЖИ И ВЫДАЧА ---
 async def create_paid_client(user_id: int, days: int, devices: int):
     try:
@@ -221,7 +223,28 @@ async def issue_subscription_after_verified_payment(*, payment_id: str, user_id:
     
     try:
         subscription = await get_subscription(user_id)
-        if subscription and subscription.get("vpn_client_id"):
+        binding = await PROVIDER.binding(user_id) if PROVIDER else None
+        had_profile = subscription and subscription.get("vpn_client_id")
+        if binding or (PROVIDER and PROVIDER.config and not had_profile):
+            now = int(time())
+            target = await expiry_target(f"payment:{payment_id}", user_id,
+                                         max(expiry_seconds(subscription) if had_profile else 0, now) + days * 86400)
+            if had_profile and not await PROVIDER.is_first_operation(user_id, f"payment:{payment_id}"):
+                target = await PROVIDER.update(user_id, subscription, f"payment:{payment_id}", target, devices)
+                client_id, subscription_key = subscription["vpn_client_id"], subscription["vpn_key"]
+            else:
+                client_id, subscription_key = await PROVIDER.first(user_id, f"payment:{payment_id}", target, devices)
+                if had_profile and subscription["vpn_client_id"] != client_id:
+                    raise RuntimeError("3x-ui retry no longer owns the saved profile")
+            expires_at = await save_subscription(
+                user_id=user_id, username=username, tariff=tariff, devices=devices, days=days,
+                vpn_client_id=client_id, vpn_key=subscription_key, expires_at=expiry_iso(target),
+            )
+            await finish_payment_issuance(payment_id.strip())
+            return {"issued": True, "subscription_url": subscription_key, "expires_at": expires_at}
+        if had_profile and PROVIDER and PROVIDER.config:
+            raise RuntimeError("Старый профиль требует ручного переноса")
+        if had_profile:
             previous_expiry = expiry_seconds(subscription)
             now = int(datetime.now(timezone.utc).timestamp())
             removed = await profile_was_removed(user_id, subscription["vpn_client_id"])
@@ -275,21 +298,34 @@ async def process_upgrade_after_verified_payment(*, payment_id: str, user_id: in
     
     try:
         sub = await get_subscription(user_id)
-        if not paid_active(sub) or not sub.get("vpn_client_id"):
+        bound = bool(PROVIDER and await PROVIDER.binding(user_id))
+        if not sub or sub.get("status") != "active" or not sub.get("vpn_client_id"):
             raise H1APIError("Нет активной платной подписки для апгрейда")
-        current = get_tariff_by_name(sub["tariff"])
-        target = get_tariff_by_name(new_tariff)
+        current = paid_tariff(sub["tariff"], sub["devices"])
+        expired = expiry_seconds(sub) <= int(time())
+        if not current or (expired and not bound):
+            raise H1APIError("Нет активной платной подписки для апгрейда")
+        target = paid_tariff(new_tariff, target_devices)
         if not target or target["devices"] != target_devices:
             raise H1APIError("В заказе указан несуществующий тариф")
         if not matches_upgrade_order(current, target, amount):
             raise H1APIError("Заказ апгрейда устарел и требует сверки")
 
         client_name = f"tg_{user_id}"
-        await update_client_device_limit(client_name, target_devices)
+        if bound:
+            if expired:
+                await PROVIDER.update(user_id, sub, f"upgrade:{payment_id}", expiry_seconds(sub), target_devices,
+                                      already_applied_only=True)
+            else:
+                await PROVIDER.update(user_id, sub, f"upgrade:{payment_id}", expiry_seconds(sub), target_devices)
+        elif PROVIDER and PROVIDER.config:
+            raise RuntimeError("Старый профиль требует ручного переноса")
+        else:
+            await update_client_device_limit(client_name, target_devices)
         await upgrade_subscription_devices(
-            user_id, new_tariff=new_tariff, new_devices=target_devices, payment_id=payment_id,
+            user_id, new_tariff=target["name"], new_devices=target_devices, payment_id=payment_id,
         )
-        return {"issued": True, "new_tariff": new_tariff, "devices": target_devices}
+        return {"issued": True, "new_tariff": target["name"], "devices": target_devices}
     except Exception as exc:
         await fail_payment_issuance(payment_id, type(exc).__name__)
         raise
@@ -303,8 +339,8 @@ async def process_payment_locked(transaction_id: str, expected_user_id: int):
     payment = await get_payment(transaction_id)
     if not payment or int(payment["user_id"]) != expected_user_id:
         return {"status": "not_found", "issued_now": False}
-    if payment["status"] == "issued":
-        return {"status": "issued", "issued_now": False}
+    if payment["status"] in {"issued", "chargebacked"}:
+        return {"status": payment["status"], "issued_now": False}
 
     transaction = await get_transaction(transaction_id)
     returned_id = transaction.get("id") or transaction.get("transactionId")
@@ -361,7 +397,7 @@ async def process_payment_locked(transaction_id: str, expected_user_id: int):
         await update_payment_status(transaction_id, status.lower())
         return {"status": status.lower(), "issued_now": False}
     if status == "CHARGEBACKED":
-        await update_payment_status(transaction_id, "chargebacked")
+        await refunds.record_chargeback_before_issuance(DB_NAME, payment, transaction, MERCHANT_ID, now=int(time()))
         return {"status": "chargebacked", "issued_now": False}
     return {"status": "pending", "issued_now": False}
 
@@ -434,6 +470,8 @@ async def renew_trial(callback: CallbackQuery):
             if not sub or not sub.get("vpn_client_id"):
                 await activate_trial(callback.message, user=callback.from_user)
                 return
+            if PROVIDER and (PROVIDER.config or await PROVIDER.binding(user_id)):
+                raise RuntimeError("Повторный триал требует сверки старого профиля")
             campaign_lte = LTE_CONFIG if LTE_CONFIG and LTE_CONFIG.replica else None
             if not await cleanup_incomplete(Path(DB_NAME), user_id) and await trial_campaign.issue_replacement(
                 DB_NAME, campaign_lte, user_id, sub, now=int(time())
@@ -450,6 +488,13 @@ async def renew_trial(callback: CallbackQuery):
 
 @dp.message(F.text == "🌍 Серверы")
 async def server_locations(message: Message):
+    if PROVIDER and PROVIDER.config:
+        countries = await PROVIDER.server_countries()
+        names = {"DE": "Германия", "CH": "Швейцария", "NL": "Нидерланды",
+                 "US": "США", "FI": "Финляндия"}
+        status = " · ".join(names[code] for code in countries) if countries else "Статус серверов временно недоступен."
+        await message.answer("🌍 Серверы\n\n" + status, reply_markup=main_keyboard)
+        return
     countries = "Германия · Нидерланды · Финляндия · Швеция · США"
     poland = "Польша — Обход БС"
     if not POLAND_AVAILABLE:
@@ -458,9 +503,14 @@ async def server_locations(message: Message):
 
 @dp.message(F.text == "☁️ Купить VPN")
 async def buy_vpn(message: Message):
+    if PROVIDER and PROVIDER.config:
+        await message.answer("В тестовом режиме покупка недоступна.", reply_markup=main_keyboard)
+        return
     lines = ["☁️ Тарифы «Воздух VPN»\n"]
     for plan in TARIFFS.values():
         lines.append(f"{plan['name']} — {plan['devices']} устр. — {plan['amount']} ₽ за {SUBSCRIPTION_DAYS} дней")
+    lines.append("\nБезлимитный трафик на пяти обычных локациях. Число устройств указано в условиях тарифа. "
+                 "Технический лимит физических устройств пока не подтверждён.")
     lines.append("\nВыбери тариф для создания платёжной ссылки.")
     await message.answer("\n".join(lines), reply_markup=get_tariffs_keyboard())
 
@@ -470,8 +520,52 @@ async def open_plans(callback: CallbackQuery):
     await callback.answer()
     await buy_vpn(callback.message)
 
+async def checkout_available(callback: CallbackQuery) -> bool:
+    """Reject a new order before contacting Platega if fulfillment is not safe."""
+    xui = bool(PROVIDER and PROVIDER.config)
+    if not xui and os.getenv("VPN_PROVIDER", "h1") == "h1":
+        return True
+    closed = "Оплата на время переноса отключена. Деньги не списаны."
+    review = "Новый заказ пока недоступен. Проверь предыдущий заказ или напиши в поддержку."
+    if not xui or os.getenv("XUI_COMMERCE_READY") != "1":
+        await callback.answer(closed, show_alert=True)
+        return False
+    try:
+        user_id = callback.from_user.id
+        # The callback middleware serializes checkout and entitlement operations per user.
+        # Read a single SQLite snapshot, never create a database if its path is wrong.
+        uri = Path(PROVIDER.path).resolve().as_uri() + "?mode=ro"
+        async with aiosqlite.connect(uri, uri=True) as db:
+            async with db.execute("""
+                SELECT
+                  EXISTS(SELECT 1 FROM payments WHERE user_id=:u AND status IN ('pending','confirmed','processing'))
+                  OR EXISTS(SELECT 1 FROM xui_entitlement_operations WHERE user_id=:u AND completed=0)
+                  OR EXISTS(SELECT 1 FROM subscription_expiry_targets WHERE user_id=:u AND applied=0)
+                  OR EXISTS(SELECT 1 FROM trial_claims WHERE user_id=:u AND status='processing'),
+                  EXISTS(SELECT 1 FROM subscriptions WHERE user_id=:u),
+                  EXISTS(SELECT 1 FROM xui_entitlement_bindings WHERE user_id=:u),
+                  EXISTS(SELECT 1 FROM subscriptions s
+                         JOIN xui_entitlement_bindings b ON b.user_id=s.user_id
+                         WHERE s.user_id=:u AND b.deployment_id=:deployment
+                           AND s.vpn_client_id=b.client_id AND s.vpn_key=:base || '/' || b.subscription_id
+                           AND EXISTS(SELECT 1 FROM xui_entitlement_operations o
+                                      WHERE o.user_id=s.user_id AND o.action='ensure' AND o.completed=1))
+            """, {"u": user_id, "deployment": PROVIDER._deployment(),
+                  "base": PROVIDER.config.subscription_base_url}) as cursor:
+                pending, sub, bound, matched = await cursor.fetchone()
+        ready = not pending and ((not sub and not bound) or bool(matched))
+    except Exception as exc:
+        logger.warning("Проверка готовности оплаты отложена: %s", type(exc).__name__)
+        ready = False
+    if not ready:
+        await callback.answer(review, show_alert=True)
+    return ready
+
+
 @dp.callback_query(F.data.in_(set(TARIFFS.keys())))
 async def choose_tariff(callback: CallbackQuery):
+    if not await checkout_available(callback):
+        return
     if not platega_is_configured():
         await callback.answer("Оплата ещё не настроена. Напиши в поддержку.", show_alert=True)
         return
@@ -482,8 +576,8 @@ async def choose_tariff(callback: CallbackQuery):
         await callback.answer("Не удалось проверить подписку. Попробуй позже.", show_alert=True)
         return
     plan = TARIFFS[callback.data]
-    if paid_active(subscription) and subscription["tariff"] != plan["name"]:
-        await callback.answer("Для продления выбери свой тариф. Лимит устройств меняется в разделе «Моя подписка».", show_alert=True)
+    if paid_active(subscription) and subscription["devices"] != plan["devices"]:
+        await callback.answer("Для продления выбери свой тариф. Повысить тариф можно в разделе «Моя подписка».", show_alert=True)
         return
     
     try:
@@ -511,6 +605,9 @@ async def trial_period(message: Message):
 async def activate_trial(message: Message, *, user=None):
     user = user or message.from_user
     user_id = user.id
+    if PROVIDER and not PROVIDER.trial_enabled(user_id):
+        await message.answer("Пробный период сейчас недоступен.", reply_markup=main_keyboard)
+        return
     try:
         sub = await get_subscription(user_id)
         if sub and sub.get("vpn_client_id"):
@@ -524,7 +621,14 @@ async def activate_trial(message: Message, *, user=None):
         
         try:
             await message.answer("⏳ Активируем твой бесплатный пробный период на 3 дня...")
-            client = await create_vpn_client(user_id=user_id, days=3, device_limit=3)
+            binding = await PROVIDER.binding(user_id) if PROVIDER else None
+            target = None
+            if binding or (PROVIDER and PROVIDER.config):
+                target = await expiry_target(f"trial:{user_id}", user_id, int(time()) + 3 * 86400)
+                client_id, link = await PROVIDER.first(user_id, f"trial:{user_id}", target, 3)
+                client = {"id": client_id, "subscription_url": link}
+            else:
+                client = await create_vpn_client(user_id=user_id, days=3, device_limit=3)
         except Exception:
             await cancel_trial_claim(user_id)
             raise
@@ -535,10 +639,10 @@ async def activate_trial(message: Message, *, user=None):
         if not isinstance(subscription_key, str) or not subscription_key.startswith("https://"):
             raise H1APIError("H1 не вернул корректную HTTPS-ссылку подписки")
             
-        await save_subscription(user_id=user_id, username=user.username, tariff=TRIAL_TARIFF, devices=3, days=3, vpn_client_id=str(client_id), vpn_key=subscription_key, created_by_bot=bool(client.get("uuid")))
-        await finish_trial_claim(user_id)
+        await save_subscription(user_id=user_id, username=user.username, tariff=TRIAL_TARIFF, devices=3, days=3, vpn_client_id=str(client_id), vpn_key=subscription_key, created_by_bot=bool(client.get("uuid")), expires_at=expiry_iso(target) if target is not None else None, finalize_trial=True)
         
-        await message.answer(f"✅ Пробный период активирован на 3 дня!\nLTE временно недоступен.\n\n🔑 Ссылка на подключение:\n{subscription_key}\n\nСохрани ссылку, она также доступна в разделе «📱 Моя подписка».", reply_markup=main_keyboard)
+        network_note = "\nБезлимитный трафик на обычных локациях."
+        await message.answer(f"✅ Пробный период активирован на 3 дня!{network_note}\n\n🔑 Ссылка на подключение:\n{subscription_key}\n\nСохрани ссылку, она также доступна в разделе «📱 Моя подписка».", reply_markup=main_keyboard)
     except Exception as exc:
         logger.warning("Ошибка активации триала: %s", type(exc).__name__)
         await message.answer("Не удалось активировать пробный период. Попробуй позже или напиши в поддержку.", reply_markup=main_keyboard)
@@ -546,6 +650,9 @@ async def activate_trial(message: Message, *, user=None):
 # --- ПРОВЕРКА ОПЛАТЫ ---
 @dp.callback_query(F.data.startswith("paycheck:"))
 async def check_payment_callback(callback: CallbackQuery, bot: Bot):
+    if PROVIDER and PROVIDER.config:
+        await callback.answer("Проверка заказов в тестовом режиме отключена.", show_alert=True)
+        return
     transaction_id = callback.data.partition(":")[2]
     if not re.fullmatch(r"[A-Za-z0-9_-]{1,55}", transaction_id):
         await callback.answer("Недействительный номер заказа.", show_alert=True)
@@ -587,6 +694,8 @@ async def back_to_menu(callback: CallbackQuery):
 async def my_subscription(message: Message):
     try:
         subscription = await get_subscription(message.from_user.id)
+        xui_mode = bool(PROVIDER and PROVIDER.config)
+        binding = await PROVIDER.binding(message.from_user.id) if PROVIDER else None
     except Exception as exc:
         logger.warning("Не удалось прочитать подписку: %s", type(exc).__name__)
         await message.answer("Не удалось проверить подписку. Попробуй немного позже.", reply_markup=main_keyboard)
@@ -597,31 +706,36 @@ async def my_subscription(message: Message):
         return
 
     is_current = expiry_seconds(subscription) > datetime.now(timezone.utc).timestamp()
+    plan = paid_tariff(subscription.get("tariff"), subscription.get("devices"))
     details = [
         "📱 Моя подписка", "",
         f"Статус: {'действует' if is_current else 'истекла'}",
-        f"Тариф: {subscription.get('tariff') or 'не указан'}",
-        f"Устройства: {subscription.get('devices') or 'не указано'}",
+        f"Тариф: {plan['name'] if plan else subscription.get('tariff') or 'не указан'}",
+        f"{'Лимит IP (пилот)' if xui_mode else 'Устройства'}: {subscription.get('devices') or 'не указано'}",
         f"Действует до: {expiry_iso(expiry_seconds(subscription))[:10]}"
     ]
-    if is_current and LTE_CONFIG and LTE_CONFIG.includes(message.from_user.id):
+    if is_current and not xui_mode and not binding and LTE_CONFIG and LTE_CONFIG.includes(message.from_user.id):
         try:
             details.extend(await lte_subscription_lines(DB_NAME, LTE_CONFIG, message.from_user.id, now=int(time())))
         except Exception as exc:
             logger.warning("Не удалось прочитать данные LTE: %s", type(exc).__name__)
             details.extend(["", "Данные LTE временно недоступны.", "Обычные серверы: безлимитный трафик"])
-    if is_current and subscription.get("vpn_key"):
+    link_eligible = (bool(binding and binding[1] == subscription.get("vpn_client_id"))
+                     if xui_mode else not binding)
+    if is_current and subscription.get("vpn_key") and link_eligible:
         details.extend(["", "🔑 Ссылка на подключение:", subscription["vpn_key"]])
+    elif is_current and not link_eligible:
+        details.extend(["", "Старая ссылка не доступна. Напиши в поддержку для проверки подписки."])
 
     # Проверяем возможность апгрейда
     upgrade_kb = None
     current_devices = subscription.get("devices", 0)
-    if current_devices < 10 and paid_active(subscription):
+    if not xui_mode and current_devices < 10 and paid_active(subscription):
         try:
             remaining_days = days_remaining(subscription)
             if remaining_days >= 1:
                 buttons = []
-                current_plan = get_tariff_by_name(subscription.get("tariff"))
+                current_plan = paid_tariff(subscription.get("tariff"), current_devices)
                 if current_plan:
                     for plan in TARIFFS.values():
                         if plan["devices"] > current_devices:
@@ -636,10 +750,11 @@ async def my_subscription(message: Message):
             logger.warning("Ошибка расчёта апгрейда: %s", type(exc).__name__)
 
     actions = upgrade_kb.inline_keyboard if upgrade_kb else []
-    actions.append([InlineKeyboardButton(text="Выбрать тариф", callback_data="plans")])
-    if paid_active(subscription):
-        actions.append([InlineKeyboardButton(text="Пригласить друга", callback_data="referrals")])
-    await message.answer("\n".join(details), reply_markup=InlineKeyboardMarkup(inline_keyboard=actions))
+    if not xui_mode:
+        actions.append([InlineKeyboardButton(text="Выбрать тариф", callback_data="plans")])
+        if paid_active(subscription):
+            actions.append([InlineKeyboardButton(text="Пригласить друга", callback_data="referrals")])
+    await message.answer("\n".join(details), reply_markup=InlineKeyboardMarkup(inline_keyboard=actions) if actions else main_keyboard)
 
 
 @dp.callback_query(F.data == "referrals")
@@ -659,6 +774,8 @@ async def referrals_screen(callback: CallbackQuery, bot: Bot):
 
 @dp.callback_query(F.data.startswith("upg:"))
 async def handle_upgrade_click(callback: CallbackQuery):
+    if not await checkout_available(callback):
+        return
     if not platega_is_configured():
         await callback.answer("Оплата не настроена.", show_alert=True)
         return
@@ -672,7 +789,7 @@ async def handle_upgrade_click(callback: CallbackQuery):
         await callback.answer("Подписка неактивна.", show_alert=True)
         return
     
-    current_plan = get_tariff_by_name(sub.get("tariff"))
+    current_plan = paid_tariff(sub.get("tariff"), sub.get("devices"))
     if not current_plan:
         await callback.answer("Текущий тариф не распознан.", show_alert=True)
         return
@@ -706,10 +823,10 @@ async def handle_upgrade_click(callback: CallbackQuery):
 
     await callback.message.answer(
         f"⬆️ Апгрейд до тарифа «{target_plan['name']}»\n\n"
-        f"Новых устройств: {target_devices}\n"
+        f"Устройств по тарифу: {target_devices}\n"
         f"Оставшийся срок: {remaining_days} дней (сохранится)\n"
         f"К доплате: {price} ₽\n\n"
-        f"Оплати по кнопке ниже. После подтверждения лимит устройств обновится автоматически.",
+        f"Оплати по кнопке ниже. После подтверждения параметры профиля обновятся автоматически.",
         reply_markup=payment_keyboard(info["payment_url"], info["transaction_id"])
     )
     await callback.answer()
@@ -814,7 +931,12 @@ async def process_referrals(bot: Bot):
                 target = await expiry_target(
                     f"referral:{friend_id}", inviter_id, expiry_seconds(subscription) + 7 * 86400,
                 )
-                await update_client_expiry(f"tg_{inviter_id}", target)
+                if PROVIDER and await PROVIDER.binding(inviter_id):
+                    target = await PROVIDER.update(inviter_id, subscription, f"referral:{friend_id}", target, subscription["devices"])
+                elif PROVIDER and PROVIDER.config:
+                    raise RuntimeError("Старый профиль требует ручного переноса")
+                else:
+                    await update_client_expiry(f"tg_{inviter_id}", target)
                 if await finish_referral(friend_id, inviter_id, expiry_iso(target)):
                     await bot.send_message(
                         inviter_id, "🎉 Твой друг подключился к Воздух VPN! Мы добавили 7 бесплатных дней к твоей подписке. Спасибо, что рекомендуешь нас!",
@@ -899,11 +1021,21 @@ async def database_cleanup_monitor(bot: Bot, path: Path):
 
 
 async def main():
+    global PROVIDER
     if not BOT_TOKEN:
         raise RuntimeError("Не задан BOT_TOKEN. Добавь токен в переменные окружения Bothost.")
+    verifier = None
+    if os.getenv("VPN_PROVIDER", "h1") == "xui":
+        from xui_readiness import SubscriptionReadiness
+        verifier = SubscriptionReadiness.from_env()
+    PROVIDER = ProviderRouter.from_env(Path(DB_NAME), verifier=verifier)
     await init_db()
-    await check_h1_on_startup()
-    if TRIAL_CAMPAIGN_ENABLED and CONFIGURED_DB_PATH:
+    await init_xui_store(Path(DB_NAME))
+    if not PROVIDER.config:
+        if await PROVIDER.has_xui_bindings():
+            raise RuntimeError("Откат к H1 с активной базой 3x-ui требует отдельной сверки.")
+        await check_h1_on_startup()
+    if not PROVIDER.config and TRIAL_CAMPAIGN_ENABLED and CONFIGURED_DB_PATH:
         try:
             added = await asyncio.to_thread(run_trial_backfill, Path(CONFIGURED_DB_PATH), now=int(time()))
             if added:
@@ -911,13 +1043,17 @@ async def main():
         except Exception as exc:
             logger.warning("Дополнение списка повторного триала не применено: %s", type(exc).__name__)
     bot = Bot(token=BOT_TOKEN)
-    monitors = [asyncio.create_task(payment_monitor(bot)), asyncio.create_task(subscription_monitor(bot))]
+    # The 3x-ui pilot must not fulfill existing real orders, notify real users
+    # or process refunds against a new provider. Production still uses H1.
+    monitors = [] if PROVIDER.config else [
+        asyncio.create_task(payment_monitor(bot)), asyncio.create_task(subscription_monitor(bot)),
+    ]
     refund_admin = os.getenv("LTE_ADMIN_CHAT_ID", "").strip()
-    if os.getenv("PLATEGA_REFUND_MONITOR") == "1" and refund_admin.isdecimal() and int(refund_admin) > 0 and platega_is_configured():
+    if not PROVIDER.config and os.getenv("PLATEGA_REFUND_MONITOR") == "1" and refund_admin.isdecimal() and int(refund_admin) > 0 and platega_is_configured():
         monitors.append(asyncio.create_task(refund_monitor(bot, int(refund_admin))))
-    if TRIAL_CAMPAIGN_ENABLED and os.getenv("TRIAL_CAMPAIGN_MAIL_APPROVED") == "1":
+    if not PROVIDER.config and TRIAL_CAMPAIGN_ENABLED and os.getenv("TRIAL_CAMPAIGN_MAIL_APPROVED") == "1":
         monitors.append(asyncio.create_task(campaign_mail(bot)))
-    if LTE_CONFIG:
+    if LTE_CONFIG and not PROVIDER.config:
         monitors.append(asyncio.create_task(lte_monitor(bot, LTE_CONFIG)))
     if CONFIGURED_DB_PATH:
         monitors.append(asyncio.create_task(database_backup_monitor(Path(CONFIGURED_DB_PATH))))
@@ -928,7 +1064,8 @@ async def main():
             monitors.append(asyncio.create_task(database_cleanup_monitor(bot, Path(CONFIGURED_DB_PATH))))
         if os.getenv("VPN_HEALTH_ENABLED") == "1":
             port = int(os.environ["PORT"])
-            monitors.append(asyncio.create_task(serve_health(bot, get_inbounds, Path(CONFIGURED_DB_PATH), port)))
+            check_panel = PROVIDER.check_live if PROVIDER.config else get_inbounds
+            monitors.append(asyncio.create_task(serve_health(bot, check_panel, Path(CONFIGURED_DB_PATH), port)))
     try:
         logger.info("Бот запускается")
         await dp.start_polling(bot)
