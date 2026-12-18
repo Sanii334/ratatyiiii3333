@@ -7,7 +7,7 @@ COPY requirements.txt ./
 RUN python -m pip install --no-cache-dir -r requirements.txt && python -m pip check
 
 COPY bot.py database.py h1_client.py lte.py platega_client.py refunds.py tariffs.py trial_campaign.py ./
-COPY vpn_provider.py xui_client.py xui_provisioning.py xui_store.py xui_readiness.py ./
+COPY vpn_provider.py xui_client.py xui_provisioning.py xui_store.py xui_readiness.py xui_inventory.py xui_revocation.py ./
 COPY ops/ ./ops/
 
 CMD ["python", "bot.py"]

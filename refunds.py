@@ -29,6 +29,11 @@ CREATE TABLE IF NOT EXISTS payment_refund_revocations (
     user_id INTEGER NOT NULL,
     revoked_at INTEGER NOT NULL
 );
+CREATE TABLE IF NOT EXISTS payment_refund_reconciliation (
+    transaction_id TEXT PRIMARY KEY REFERENCES payments(transaction_id),
+    opened_at INTEGER NOT NULL,
+    resolved_at INTEGER
+);
 CREATE TABLE IF NOT EXISTS service_entitlements (
     user_id INTEGER PRIMARY KEY,
     profile_uuid TEXT NOT NULL,
@@ -51,11 +56,11 @@ def kopecks(value):
 
 
 def verified_observation(payment, transaction, merchant_id):
-    status = transaction.get("status")
+    status = str(transaction.get("status", "")).upper()
     if status not in ("CHARGEBACKED", "PARTIALLY_REFUNDED", "DISPUTED"):
         return None
     details = transaction.get("paymentDetails")
-    if (str(transaction.get("id") or "") != payment["transaction_id"]
+    if (str(transaction.get("id") or transaction.get("transactionId") or "") != payment["transaction_id"]
             or not merchant_id
             or str(transaction.get("merchantId") or transaction.get("mechantId") or "") != merchant_id
             or not isinstance(details, dict) or details.get("currency") != "RUB"
@@ -112,6 +117,38 @@ async def record_observation(path, payment, observation, *, now):
         await db.commit()
 
 
+async def record_chargeback_before_issuance(path, payment, transaction, merchant_id, *, now):
+    """Keep terminal status, the verified refund and any uncertain write atomic."""
+    observation = verified_observation(payment, transaction, merchant_id)
+    if observation is None or observation[0] != "full":
+        raise PlategaAPIError("Platega не подтвердил полный возврат")
+
+    transaction_id = payment["transaction_id"]
+    async with aiosqlite.connect(path) as db:
+        await db.execute("BEGIN IMMEDIATE")
+        row = await one(db, """
+            SELECT status FROM payments WHERE transaction_id=? AND user_id=? AND amount=?
+        """, (transaction_id, payment["user_id"], payment["amount"]))
+        if row is None:
+            raise PlategaAPIError("Сохранённые данные заказа изменились")
+        await db.execute("""
+            INSERT OR IGNORE INTO payment_refund_observations(transaction_id,status,amount_kopecks,observed_at)
+            VALUES (?,?,?,?)
+        """, (transaction_id, *observation, now))
+        if row[0] != "issued":
+            # A lease is created before any possible panel mutation. A failed
+            # lease does not prove that the remote mutation was rolled back.
+            await db.execute("""
+                INSERT OR IGNORE INTO payment_refund_reconciliation(transaction_id,opened_at)
+                SELECT payment_id,? FROM payment_issuance WHERE payment_id=? AND user_id=?
+            """, (now, transaction_id, payment["user_id"]))
+            await db.execute("""
+                UPDATE payments SET status='chargebacked',updated_at=datetime(?, 'unixepoch')
+                WHERE transaction_id=? AND status<>'chargebacked'
+            """, (now, transaction_id))
+        await db.commit()
+
+
 async def revoke_if_no_rights_remain(path, user_id, *, now):
     """Expire a verified bot-owned profile only if there is no surviving entitlement."""
     async with aiosqlite.connect(path) as db:
@@ -131,6 +168,10 @@ async def revoke_if_no_rights_remain(path, user_id, *, now):
             JOIN managed_vpn_profiles v ON v.user_id = s.user_id AND v.uuid = s.vpn_client_id
             WHERE s.user_id = ? AND s.status = 'active' AND v.state = 'live'
               AND NOT EXISTS (SELECT 1 FROM payment_refund_revocations x WHERE x.transaction_id=?)
+              AND NOT EXISTS (
+                    SELECT 1 FROM payment_refund_reconciliation q JOIN payments qp USING(transaction_id)
+                    WHERE qp.user_id=s.user_id AND q.resolved_at IS NULL
+              )
               AND NOT EXISTS (SELECT 1 FROM service_entitlements e WHERE e.user_id=s.user_id
                               AND e.profile_uuid=s.vpn_client_id AND e.expires_at > ?)
               AND NOT EXISTS (
@@ -195,6 +236,10 @@ async def adjust_latest_refunded_change(path, user_id, *, now):
                    COALESCE(unixepoch(s.expires_at), CAST(s.expires_at AS INTEGER))
             FROM subscriptions s JOIN managed_vpn_profiles v USING(user_id)
             WHERE s.user_id=? AND s.status='active' AND s.vpn_client_id=v.uuid AND v.state='live'
+              AND NOT EXISTS (
+                    SELECT 1 FROM payment_refund_reconciliation q JOIN payments qp USING(transaction_id)
+                    WHERE qp.user_id=s.user_id AND q.resolved_at IS NULL
+              )
               AND NOT EXISTS (SELECT 1 FROM service_entitlements e WHERE e.user_id=s.user_id)
               AND NOT EXISTS (SELECT 1 FROM payments p WHERE p.user_id=s.user_id
                               AND p.status IN ('pending','confirmed','processing'))
@@ -287,17 +332,23 @@ async def send_notifications(path, bot, admin):
 
     async with aiosqlite.connect(path) as db:
         async with db.execute("""
-            SELECT r.transaction_id, r.status, r.amount_kopecks, r.admin_notified, r.user_notified, p.user_id
+            SELECT r.transaction_id, r.status, r.amount_kopecks, r.admin_notified, r.user_notified, p.user_id,
+                   q.transaction_id IS NOT NULL AND q.resolved_at IS NULL
             FROM payment_refund_observations r JOIN payments p USING(transaction_id)
+            LEFT JOIN payment_refund_reconciliation q USING(transaction_id)
             WHERE r.admin_notified = 0 OR (r.status = 'full' AND r.user_notified = 0)
             ORDER BY r.observed_at, r.rowid LIMIT 50
         """) as cursor:
             events = await cursor.fetchall()
-        for payment_id, status, amount, admin_sent, user_sent, user in events:
+        for payment_id, status, amount, admin_sent, user_sent, user, review_pending in events:
             names = {"full": "полный возврат", "partial": "частичный возврат", "disputed": "платёж на проверке"}
             if not admin_sent:
                 try:
-                    await bot.send_message(admin, f"Platega подтвердил статус «{names[status]}». Проверьте права по платежу в кабинете.")
+                    text = ("Platega подтвердил возврат после прерванной выдачи. "
+                            "Проверьте незакрытые записи payment_refund_reconciliation и доступ в панели."
+                            if review_pending else
+                            f"Platega подтвердил статус «{names[status]}». Проверьте права по платежу в кабинете.")
+                    await bot.send_message(admin, text)
                 except TelegramForbiddenError:
                     # Terminal delivery outcome, as for blocked user notifications.
                     # Leaving it pending would starve newer entries in the bounded queue.

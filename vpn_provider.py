@@ -1,23 +1,31 @@
 """Explicit routing for subscriptions bound to the 3x-ui deployment."""
 
+import asyncio
 import json
 import os
 from pathlib import Path
+from time import monotonic
 
 import aiohttp
 import aiosqlite
 
 from xui_client import XUIClient, XUIConfig, XUIIdentity
+from xui_inventory import available_countries
 from xui_provisioning import ProvisioningUnavailable, deployment_id, provision_subscription
 from xui_store import finish_operation, prepare_operation
 
 
 class ProviderRouter:
-    def __init__(self, path: Path, config: XUIConfig | None, verifier=None, pilot_ids=frozenset()):
+    def __init__(self, path: Path, config: XUIConfig | None, verifier=None, pilot_ids=frozenset(),
+                 country_inbounds=None):
         self.path = path
         self.config = config
         self.verify = verifier
         self.pilot_ids = pilot_ids
+        self._country_inbounds = dict(country_inbounds or {})
+        self._inventory_lock = asyncio.Lock()
+        self._inventory = ()
+        self._inventory_until = 0.0
 
     @classmethod
     def from_env(cls, path: Path, *, verifier=None):
@@ -46,7 +54,23 @@ class ProviderRouter:
         return cls(path, XUIConfig(
             os.environ["XUI_PANEL_URL"], os.environ["XUI_API_TOKEN"],
             os.environ["XUI_SUBSCRIPTION_BASE_URL"], tuple(mapping.values()), api_verified=True,
-        ), verifier, pilot_ids)
+        ), verifier, pilot_ids, country_inbounds=mapping)
+
+    async def server_countries(self):
+        """Menu-only status; supersede both successes and failures after five seconds."""
+        if not self.config:
+            return ()
+        async with self._inventory_lock:
+            if monotonic() >= self._inventory_until:
+                async with aiohttp.ClientSession(trust_env=False) as session:
+                    self._inventory = await available_countries(self.config, self._country_inbounds, session)
+                self._inventory_until = monotonic() + 5
+            return self._inventory
+
+    async def has_xui_bindings(self):
+        async with aiosqlite.connect(self.path) as db:
+            async with db.execute("SELECT 1 FROM xui_entitlement_bindings LIMIT 1") as cursor:
+                return await cursor.fetchone() is not None
 
     def trial_enabled(self, user_id: int) -> bool:
         return self.config is None or user_id in self.pilot_ids

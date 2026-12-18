@@ -55,6 +55,7 @@ class PilotBotSmoke(unittest.IsolatedAsyncioTestCase):
         self.path = Path(self.enterContext(tempfile.TemporaryDirectory())) / "pilot.db"
         self.countries = {c: c.lower() + ".example.invalid:443" for c in ("DE", "CH", "NL", "US", "FI")}
         self.manifest_size = len(self.countries)
+        self.offline_countries = set()
         self.record = None
         self.ids = []
         self.writes = self.fetches = 0
@@ -122,6 +123,24 @@ class PilotBotSmoke(unittest.IsolatedAsyncioTestCase):
 
     def manifest(self, url, **kw):
         self.assertIs(kw["allow_redirects"], False)
+        if url.startswith(self.PANEL + "/panel/api/"):
+            self.assertEqual(kw["headers"]["Authorization"], "Bearer offline-fixture-only")
+            path = url.removeprefix(self.PANEL + "/panel/api")
+            master = {"panelGuid": "master", "xray": {"state": "running", "errorMsg": ""}}
+            inbounds, nodes = [], []
+            for index, country in enumerate(self.countries, start=1):
+                local = country == "DE"
+                origin = "master" if local else country
+                inbounds.append(dict(id=index, originNodeGuid=origin, nodeId=None if local else index,
+                                     protocol="vless", enable=True, expiryTime=0, excludeFromSub=False))
+                if not local:
+                    nodes.append(dict(id=index, guid=origin, parentGuid="master", enable=True,
+                                      status="offline" if country in self.offline_countries else "online",
+                                      xrayState="running", xrayError="", configDirty=False,
+                                      lastHeartbeat=int(time.time())))
+            return Response({"success": True, "obj": {
+                "/server/status": master, "/nodes/list": nodes, "/inbounds/list/slim": inbounds,
+            }[path]})
         self.assertEqual(url, self.SUB + "/" + self.record["subId"])
         self.fetches += 1
         profiles = [f"vless://{self.record['uuid']}@{ep}#{country}"
@@ -182,3 +201,10 @@ class PilotBotSmoke(unittest.IsolatedAsyncioTestCase):
         self.assertIn(self.SUB + "/" + self.record["subId"], issued)
         self.assertEqual(self.writes, 1)
         self.assertEqual(bot.expiry_seconds(await database.get_subscription(self.USER)), self.now + 3 * 86400)
+
+    async def test_server_menu_omits_a_node_reported_offline(self):
+        self.offline_countries.add("CH")
+        text = await self.boot((self.USER, self.SERVERS))
+        for name in ("Германия", "Нидерланды", "Финляндия", "США"):
+            self.assertIn(name, text)
+        self.assertNotIn("Швейцария", text)

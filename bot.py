@@ -337,8 +337,8 @@ async def process_payment_locked(transaction_id: str, expected_user_id: int):
     payment = await get_payment(transaction_id)
     if not payment or int(payment["user_id"]) != expected_user_id:
         return {"status": "not_found", "issued_now": False}
-    if payment["status"] == "issued":
-        return {"status": "issued", "issued_now": False}
+    if payment["status"] in {"issued", "chargebacked"}:
+        return {"status": payment["status"], "issued_now": False}
 
     transaction = await get_transaction(transaction_id)
     returned_id = transaction.get("id") or transaction.get("transactionId")
@@ -395,7 +395,7 @@ async def process_payment_locked(transaction_id: str, expected_user_id: int):
         await update_payment_status(transaction_id, status.lower())
         return {"status": status.lower(), "issued_now": False}
     if status == "CHARGEBACKED":
-        await update_payment_status(transaction_id, "chargebacked")
+        await refunds.record_chargeback_before_issuance(DB_NAME, payment, transaction, MERCHANT_ID, now=int(time()))
         return {"status": "chargebacked", "issued_now": False}
     return {"status": "pending", "issued_now": False}
 
@@ -487,7 +487,11 @@ async def renew_trial(callback: CallbackQuery):
 @dp.message(F.text == "🌍 Серверы")
 async def server_locations(message: Message):
     if PROVIDER and PROVIDER.config:
-        await message.answer("🌍 Серверы\n\nГермания · Швейцария · Нидерланды · США · Финляндия", reply_markup=main_keyboard)
+        countries = await PROVIDER.server_countries()
+        names = {"DE": "Германия", "CH": "Швейцария", "NL": "Нидерланды",
+                 "US": "США", "FI": "Финляндия"}
+        status = " · ".join(names[code] for code in countries) if countries else "Статус серверов временно недоступен."
+        await message.answer("🌍 Серверы\n\n" + status, reply_markup=main_keyboard)
         return
     countries = "Германия · Нидерланды · Финляндия · Швеция · США"
     poland = "Польша — Обход БС"
@@ -1023,6 +1027,8 @@ async def main():
     await init_db()
     await init_xui_store(Path(DB_NAME))
     if not PROVIDER.config:
+        if await PROVIDER.has_xui_bindings():
+            raise RuntimeError("Откат к H1 с активной базой 3x-ui требует отдельной сверки.")
         await check_h1_on_startup()
     if not PROVIDER.config and TRIAL_CAMPAIGN_ENABLED and CONFIGURED_DB_PATH:
         try:
