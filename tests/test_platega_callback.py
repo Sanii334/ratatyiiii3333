@@ -6,10 +6,11 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import aiosqlite
 import platega_client
+from aiohttp.test_utils import TestClient, TestServer
 
 from platega_callback import (
     CallbackInbox, InvalidSnapshot, MAX_BODY_BYTES, ReconcilePending,
-    accept_callback, reconcile_one,
+    accept_callback, callback_application, reconcile_one,
 )
 
 ORDER = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
@@ -57,6 +58,37 @@ class CallbackSimulationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await self.send(secret=""), 503)
         self.assertEqual(await self.inbox.pending(), [])
         self.get_status.assert_not_awaited()
+
+    async def test_http_callback_authenticates_bounds_body_and_queues_before_ack(self):
+        app = callback_application(merchant_id=MERCHANT, secret=SECRET, inbox=self.inbox)
+        server = TestServer(app)
+        async with TestClient(server) as client:
+            path = "/platega/callback"
+            async with client.post(path, data=b"{}", headers=HEADERS[:-1]) as response:
+                self.assertEqual(response.status, 401)
+            async with client.post(path, data=b"{}", headers=HEADERS + [("x-secret", SECRET)]) as response:
+                self.assertEqual(response.status, 400)
+            async with client.post(path, data=b"{}", headers=HEADERS + [("Content-Encoding", "gzip")]) as response:
+                self.assertEqual(response.status, 415)
+
+            async def oversized():
+                yield b" " * MAX_BODY_BYTES
+                yield b" "
+
+            async with client.post(path, data=oversized(), headers=HEADERS) as response:
+                self.assertEqual(response.status, 413)
+            self.assertEqual(await self.inbox.pending(), [])
+            for status in ("CHARGEBACKED", "CONFIRMED"):
+                event = json.dumps({**EVENT, "status": status, "amount": 99}).encode()
+                async with client.post(path, data=event, headers=HEADERS) as response:
+                    self.assertEqual(response.status, 200)
+                    self.assertEqual(await response.read(), b"")
+
+        self.get_status.assert_not_awaited()
+        work, = await CallbackInbox(self.db).pending()
+        self.assertTrue(await self.reconcile(work))
+        self.apply.assert_awaited_once_with(self.lookup.return_value, self.get_status.return_value, "CONFIRMED")
+        self.assertEqual(await self.inbox.pending(), [])
 
     async def test_invalid_transport_never_creates_work(self):
         self.assertEqual(await self.send(method="GET"), 405)

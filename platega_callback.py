@@ -12,6 +12,8 @@ from decimal import Decimal, DecimalException
 from hmac import compare_digest
 from uuid import UUID
 
+from aiohttp import web
+
 CALLBACK_STATUSES = frozenset({
     "CONFIRMED", "CANCELED", "CHARGEBACKED", "PARTIALLY_REFUNDED", "DISPUTED",
 })
@@ -21,6 +23,7 @@ SUBSCRIPTION_STATUSES = frozenset({
 })
 CANONICAL_STATUSES = CALLBACK_STATUSES | {"PENDING", "EXPIRED", "FAILED"}
 MAX_BODY_BYTES = 8192
+BODY_TIMEOUT_SECONDS = 5
 
 
 class InvalidSnapshot(ValueError):
@@ -37,6 +40,12 @@ def _credential(value):
 
 def _equals(left, right):
     return _credential(left) and compare_digest(left, right)
+
+
+def _authenticated(fields, merchant_id, secret):
+    merchant_ok = _equals(fields.get("x-merchantid"), merchant_id)
+    secret_ok = _equals(fields.get("x-secret"), secret)
+    return merchant_ok and secret_ok
 
 
 def _json_object(pairs):
@@ -104,9 +113,7 @@ async def accept_callback(*, method, headers, body, merchant_id, secret, inbox):
         fields = _fields(headers)
     except (AttributeError, TypeError, ValueError):
         return 400
-    merchant_ok = _equals(fields.get("x-merchantid"), merchant_id)
-    secret_ok = _equals(fields.get("x-secret"), secret)
-    if not (merchant_ok and secret_ok):
+    if not _authenticated(fields, merchant_id, secret):
         return 401
     encoding = fields.get("content-encoding", "identity")
     content_type = fields.get("content-type", "")
@@ -150,6 +157,40 @@ async def accept_callback(*, method, headers, body, merchant_id, secret, inbox):
     except Exception:
         return 503
     return 200
+
+
+def callback_application(*, merchant_id, secret, inbox):
+    """Build the isolated HTTP adapter without starting a listener."""
+    if not _credential(merchant_id) or not _credential(secret):
+        raise ValueError("Callback credentials are required")
+
+    async def receive(request):
+        try:
+            headers = tuple(request.headers.items())
+            fields = _fields(headers)
+        except ValueError:
+            return web.Response(status=400)
+        if not _authenticated(fields, merchant_id, secret):
+            return web.Response(status=401)
+        if fields.get("content-encoding", "identity").lower() != "identity":
+            return web.Response(status=415)
+        if request.content_length is not None and request.content_length > MAX_BODY_BYTES:
+            return web.Response(status=413)
+        try:
+            body = await asyncio.wait_for(request.read(), timeout=BODY_TIMEOUT_SECONDS)
+        except TimeoutError:
+            return web.Response(status=408)
+        except web.HTTPRequestEntityTooLarge:
+            return web.Response(status=413)
+        status = await accept_callback(
+            method=request.method, headers=headers, body=body, merchant_id=merchant_id,
+            secret=secret, inbox=inbox,
+        )
+        return web.Response(status=status, headers={"Cache-Control": "no-store"})
+
+    app = web.Application(client_max_size=MAX_BODY_BYTES + 1, handler_args={"auto_decompress": False})
+    app.router.add_post("/platega/callback", receive)
+    return app
 
 
 class CallbackInbox:
