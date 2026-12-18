@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 import re
 import secrets
+import time
 from dataclasses import dataclass, field
 from urllib.parse import urlsplit
 from uuid import UUID, uuid4
@@ -93,7 +94,7 @@ class XUIState:
 
 class XUIClient:
     _MAX_BYTES = 1_000_000
-    _API = "/panel/api/clients"
+    _API = "/panel/api"
 
     def __init__(self, config: XUIConfig, session: aiohttp.ClientSession):
         self.config = config
@@ -103,15 +104,16 @@ class XUIClient:
         """Construct the configured URL; caller must verify state before sharing it."""
         return self.config.subscription_base_url + "/" + identity.subscription_id
 
-    async def _call(self, method, path, *, body=None, params=None):
+    async def _call(self, method, path, *, body=None, params=None, group="/clients"):
         kwargs = {"headers": {"Authorization": "Bearer " + self.config.token, "Accept": "application/json"},
                   "timeout": aiohttp.ClientTimeout(total=10), "allow_redirects": False}
         if params is not None:
             kwargs["params"] = params
         if body is not None:
             kwargs["json"] = body
+        url = self.config.panel_url + self._API + group + path
         try:
-            async with self._session.request(method, self.config.panel_url + self._API + path, **kwargs) as response:
+            async with self._session.request(method, url, **kwargs) as response:
                 if response.status != 200 or response.content_type != "application/json":
                     raise XUIError("Unexpected 3x-ui HTTP response")
                 chunks = bytearray()
@@ -129,7 +131,7 @@ class XUIClient:
             raise _Rejected("3x-ui rejected the operation")
         return payload.get("obj")
 
-    async def _lookup(self, identity: XUIIdentity):
+    async def _lookup(self, identity: XUIIdentity, *, allow_partial=False):
         try:
             data = await self._call("GET", "/get/" + identity.email)
         except _Rejected:
@@ -152,13 +154,17 @@ class XUIClient:
         expiry = record.get("expiryTime")
         limit = record.get("limitIp")
         enabled = record.get("enable")
-        if (not isinstance(ids, list) or any(type(item) is not int for item in ids)
-                or tuple(sorted(ids)) != self.config.inbound_ids
+        if not isinstance(ids, list) or not ids or any(type(item) is not int for item in ids):
+            raise XUIError("Managed 3x-ui client has invalid memberships")
+        memberships = tuple(sorted(set(ids)))
+        if (len(memberships) != len(ids)
+                or not (memberships == self.config.inbound_ids
+                        or (allow_partial and set(memberships) < set(self.config.inbound_ids)))
                 or type(expiry) is not int or expiry <= 0 or expiry % 1000
                 or type(limit) is not int or limit <= 0 or type(enabled) is not bool
                 or type(record.get("totalGB")) is not int or record["totalGB"] != 0):
             raise XUIError("Managed 3x-ui client has unexpected settings or memberships")
-        return XUIState(expiry // 1000, limit, enabled, self.config.inbound_ids), record
+        return XUIState(expiry // 1000, limit, enabled, memberships), record
 
     async def read(self, identity: XUIIdentity) -> XUIState | None:
         result = await self._lookup(identity)
@@ -202,15 +208,58 @@ class XUIClient:
             raise XUIError("3x-ui write read-back does not match")
         return target
 
+    async def _assert_attachable(self, missing: list[int]) -> None:
+        # Avoid attaching the client to a number now assigned to a different
+        # protocol, disabled inbound, or an inbound hidden from subscriptions.
+        rows = await self._call("GET", "/list/slim", group="/inbounds")
+        if not isinstance(rows, list):
+            raise XUIError("Could not confirm intended 3x-ui inbound types")
+        expected = set(missing)
+        seen = set()
+        now_ms = time.time() * 1000
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
+            inbound_id = row.get("id")
+            if type(inbound_id) is not int or inbound_id not in expected:
+                continue
+            expiry = row.get("expiryTime")
+            if (inbound_id in seen or row.get("protocol") != "vless"
+                    or row.get("enable") is not True or row.get("excludeFromSub") is not False
+                    or type(expiry) is not int or (expiry != 0 and expiry <= now_ms)):
+                raise XUIError("Intended 3x-ui inbound is no longer eligible")
+            seen.add(inbound_id)
+        if seen != expected:
+            raise XUIError("Intended 3x-ui inbound could not be located")
+
     async def ensure(self, identity: XUIIdentity, expires_at: int, ip_limit: int) -> XUIState:
+        """Reconcile a durable first-issuance operation; verify all locations separately."""
         target = self._target(expires_at, ip_limit, True)
-        current = await self.read(identity)
+        observed = await self._lookup(identity, allow_partial=True)
+        if observed is None:
+            body = {"client": self._payload(identity, target), "inboundIds": list(self.config.inbound_ids)}
+            return await self._post_and_confirm("/add", body, identity, target)
+        current, record = observed
         if current == target:
             return target
-        if current is not None:
+        if (current.expires_at, current.ip_limit, current.enabled) != (expires_at, ip_limit, True):
             raise XUIError("Client already exists with different scope; use an explicit update")
-        body = {"client": self._payload(identity, target), "inboundIds": list(self.config.inbound_ids)}
-        return await self._post_and_confirm("/add", body, identity, target)
+        missing = [inbound_id for inbound_id in target.inbound_ids if inbound_id not in current.inbound_ids]
+        await self._assert_attachable(missing)
+
+        # A new central lookup before a write avoids repeating work already
+        # committed by an earlier ambiguous request. Never attach twice in
+        # this call; even a successful response is followed by strict readback.
+        rechecked = await self._lookup(identity, allow_partial=True)
+        if rechecked and rechecked[0] == target:
+            return target
+        if rechecked != observed or expires_at <= time.time():
+            raise XUIError("3x-ui repair scope changed or expired; do not write")
+        if any(record.get(key) for key in ("password", "auth", "reverse", "privateKey",
+                                          "publicKey", "allowedIPs", "preSharedKey", "secret")):
+            raise XUIError("Will not expand a nonstandard 3x-ui client")
+        return await self._post_and_confirm("/" + identity.email + "/attach",
+                                            {"inboundIds": missing}, identity, target)
 
     async def update(self, identity: XUIIdentity, expires_at: int, ip_limit: int, enabled: bool = True) -> XUIState:
         return await self._change(identity, self._target(expires_at, ip_limit, enabled))
